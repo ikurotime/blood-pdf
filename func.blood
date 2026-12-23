@@ -1,0 +1,1265 @@
+/// PDF functions (types 2/3/4), colour spaces and shadings.
+namespace bloodpdf
+
+@derive(Copy, Eq, Show)
+pub struct PsOp {
+    pub op: u8,
+    pub num: f64,
+    pub idx: u64
+}
+
+pub struct PsProg {
+    pub ops: Vec<PsOp>,
+    pub procs: Vec<Vec<PsOp>>
+}
+
+pub struct PdfFunc {
+    pub kind: u8,
+    pub c0: Vec<f64>,
+    pub c1: Vec<f64>,
+    pub n: f64,
+    pub domain: Vec<f64>,
+    pub range: Vec<f64>,
+    pub bounds: Vec<f64>,
+    pub encode: Vec<f64>,
+    pub funcs: Vec<PdfFunc>,
+    pub prog: PsProg,
+    pub sampled_size: Vec<u64>,
+    pub sampled_data: Vec<u8>,
+    pub sampled_bps: u64,
+    pub sampled_encode: Vec<f64>,
+    pub sampled_decode: Vec<f64>
+}
+
+pub fn PdfFunc.empty() -> PdfFunc {
+    PdfFunc {
+        kind: 2u8, c0: [], c1: [], n: 1.0, domain: [], range: [], bounds: [], encode: [],
+        funcs: [], prog: PsProg { ops: [], procs: [] }, sampled_size: [], sampled_data: [],
+        sampled_bps: 8u64, sampled_encode: [], sampled_decode: []
+    }
+}
+
+pub fn PdfFunc.const_rgb(r: f64, g: f64, b: f64) -> PdfFunc {
+    PdfFunc {
+        kind: 2u8, c0: [r, g, b], c1: [r, g, b], n: 1.0, domain: [0.0, 1.0], range: [0.0, 1.0, 0.0, 1.0, 0.0, 1.0],
+        bounds: [], encode: [], funcs: [], prog: PsProg { ops: [], procs: [] }, sampled_size: [],
+        sampled_data: [], sampled_bps: 8u64, sampled_encode: [], sampled_decode: []
+    }
+}
+
+fn read_num_array(data: [u8], mut doc: pdf.Doc, id: pdf.ObjId) -> Vec<f64> fails { Error } {
+    let out: Vec<f64> = Vec.with_capacity(4)
+    match as_array(data, mut doc, id)? {
+        .None => return out,
+        .Some(items) => {
+            for it in items {
+                match as_f64(data, mut doc, it)? {
+                    .Some(v) => out.push(v),
+                    .None => {}
+                }
+            }
+        }
+    }
+    out
+}
+
+fn parse_ps_tokens(src: [u8], mut pos: u64, mut procs: Vec<Vec<PsOp>>, stop_brace: bool, mut out: Vec<PsOp>) fails { Error } {
+    let n = src.len()
+    while pos < n {
+        // skip whitespace and comments
+        while pos < n {
+            let b = src[pos]
+            if std.bytes.is_space(b) { pos += 1u64 }
+            else if b == '%' {
+                while pos < n && src[pos] != '\n' && src[pos] != '\r' { pos += 1u64 }
+            } else { break }
+        }
+        if pos >= n { break }
+        let b = src[pos]
+        if b == '}' {
+            if stop_brace {
+                pos += 1u64
+                return
+            }
+            pos += 1u64
+            continue
+        }
+        if b == '{' {
+            pos += 1u64
+            let inner: Vec<PsOp> = Vec.with_capacity(4)
+            parse_ps_tokens(src, mut pos, mut procs, true, mut inner)?
+            let idx = procs.len()
+            procs.push(inner)
+            out.push(PsOp { op: 200u8, num: 0.0, idx: idx })
+            continue
+        }
+        if b == '(' {
+            // string operand: not needed for calculator functions; skip
+            pos += 1u64
+            let depth: u64 = 1u64
+            while pos < n && depth > 0u64 {
+                if src[pos] == '\\' { pos += 2u64 }
+                else {
+                    if src[pos] == '(' { depth += 1u64 }
+                    else if src[pos] == ')' { depth -= 1u64 }
+                    pos += 1u64
+                }
+            }
+            continue
+        }
+        if b == '[' {
+            pos += 1u64
+            out.push(PsOp { op: 201u8, num: 0.0, idx: 0u64 })
+            continue
+        }
+        if b == ']' {
+            pos += 1u64
+            out.push(PsOp { op: 202u8, num: 0.0, idx: 0u64 })
+            continue
+        }
+        // token until whitespace or delimiter
+        let start = pos
+        while pos < n {
+            let c = src[pos]
+            if std.bytes.is_space(c) || c == '{' || c == '}' || c == '[' || c == ']' || c == '(' || c == ')' { break }
+            pos += 1u64
+        }
+        if pos == start { pos += 1u64; continue }
+        let tok = std.text.from_utf8_slice(src[start..pos]) catch { std.Malformed { .. } => { pos += 1u64; continue } }
+        let is_num = true
+        let v = std.num.parse_f64(tok) catch { std.Malformed { .. } => { is_num = false; 0.0 } }
+        if is_num {
+            out.push(PsOp { op: 0u8, num: v, idx: 0u64 })
+        } else {
+            let code = ps_opcode(tok)
+            if code != 0u8 {
+                out.push(PsOp { op: code, num: 0.0, idx: 0u64 })
+            }
+        }
+    }
+}
+
+fn ps_opcode(tok: str) -> u8 {
+    if tok == "add" { return 1u8 }
+    if tok == "sub" { return 2u8 }
+    if tok == "mul" { return 3u8 }
+    if tok == "div" { return 4u8 }
+    if tok == "idiv" { return 5u8 }
+    if tok == "mod" { return 6u8 }
+    if tok == "neg" { return 7u8 }
+    if tok == "abs" { return 8u8 }
+    if tok == "sqrt" { return 9u8 }
+    if tok == "dup" { return 10u8 }
+    if tok == "exch" { return 11u8 }
+    if tok == "pop" { return 12u8 }
+    if tok == "index" { return 13u8 }
+    if tok == "roll" { return 14u8 }
+    if tok == "if" { return 15u8 }
+    if tok == "ifelse" { return 16u8 }
+    if tok == "eq" { return 17u8 }
+    if tok == "ne" { return 18u8 }
+    if tok == "gt" { return 19u8 }
+    if tok == "ge" { return 20u8 }
+    if tok == "lt" { return 21u8 }
+    if tok == "le" { return 22u8 }
+    if tok == "and" { return 23u8 }
+    if tok == "or" { return 24u8 }
+    if tok == "not" { return 25u8 }
+    if tok == "xor" { return 26u8 }
+    if tok == "bitshift" { return 27u8 }
+    if tok == "true" { return 28u8 }
+    if tok == "false" { return 29u8 }
+    if tok == "copy" { return 30u8 }
+    if tok == "cvi" { return 31u8 }
+    if tok == "cvr" { return 32u8 }
+    if tok == "floor" { return 33u8 }
+    if tok == "ceiling" { return 34u8 }
+    if tok == "round" { return 35u8 }
+    if tok == "truncate" { return 36u8 }
+    if tok == "sin" { return 37u8 }
+    if tok == "cos" { return 38u8 }
+    if tok == "atan" { return 39u8 }
+    if tok == "exp" { return 40u8 }
+    if tok == "ln" { return 41u8 }
+    if tok == "log" { return 42u8 }
+    if tok == "atan2" { return 43u8 }
+    0u8
+}
+
+@derive(Copy, Eq, Show)
+struct PsItem {
+    is_num: bool,
+    num: f64,
+    idx: u64
+}
+
+fn ps_push_num(mut st: Vec<PsItem>, v: f64) {
+    st.push(PsItem { is_num: true, num: v, idx: 0u64 })
+}
+
+fn ps_pop_num(mut st: Vec<PsItem>) -> f64 {
+    let n = st.len()
+    if n == 0u64 { return 0.0 }
+    let it = st[n - 1u64]
+    st.truncate(n - 1u64)
+    let res = if it.is_num { it.num } else { 0.0 }
+    res
+}
+
+fn ps_pop_item(mut st: Vec<PsItem>) -> PsItem {
+    let n = st.len()
+    if n == 0u64 { return PsItem { is_num: true, num: 0.0, idx: 0u64 } }
+    let it = st[n - 1u64]
+    st.truncate(n - 1u64)
+    it
+}
+
+fn ps_run(prog: PsProg, ops: [PsOp], mut st: Vec<PsItem>) {
+    for op in ops {
+        let code = op.op
+        if code == 0u8 {
+            ps_push_num(mut st, op.num)
+        } else if code == 200u8 {
+            st.push(PsItem { is_num: false, num: 0.0, idx: op.idx })
+        } else if code == 1u8 {
+            let b = ps_pop_num(mut st)
+            let a = ps_pop_num(mut st)
+            ps_push_num(mut st, a + b)
+        } else if code == 2u8 {
+            let b = ps_pop_num(mut st)
+            let a = ps_pop_num(mut st)
+            ps_push_num(mut st, a - b)
+        } else if code == 3u8 {
+            let b = ps_pop_num(mut st)
+            let a = ps_pop_num(mut st)
+            ps_push_num(mut st, a * b)
+        } else if code == 4u8 {
+            let b = ps_pop_num(mut st)
+            let a = ps_pop_num(mut st)
+            if b == 0.0 { ps_push_num(mut st, 0.0) } else { ps_push_num(mut st, a / b) }
+        } else if code == 5u8 {
+            let b = ps_pop_num(mut st)
+            let a = ps_pop_num(mut st)
+            if b == 0.0 { ps_push_num(mut st, 0.0) } else { ps_push_num(mut st, std.f64.trunc(a / b)) }
+        } else if code == 6u8 {
+            let b = ps_pop_num(mut st)
+            let a = ps_pop_num(mut st)
+            if b == 0.0 { ps_push_num(mut st, 0.0) } else { ps_push_num(mut st, a - std.f64.floor(a / b) * b) }
+        } else if code == 7u8 {
+            let a = ps_pop_num(mut st)
+            ps_push_num(mut st, -a)
+        } else if code == 8u8 {
+            let a = ps_pop_num(mut st)
+            ps_push_num(mut st, std.f64.abs(a))
+        } else if code == 9u8 {
+            let a = ps_pop_num(mut st)
+            if a < 0.0 { ps_push_num(mut st, 0.0) } else { ps_push_num(mut st, std.f64.sqrt(a)) }
+        } else if code == 10u8 {
+            let it = ps_pop_item(mut st)
+            st.push(it)
+            st.push(it)
+        } else if code == 11u8 {
+            let b = ps_pop_item(mut st)
+            let a = ps_pop_item(mut st)
+            st.push(b)
+            st.push(a)
+        } else if code == 12u8 {
+            let _ = ps_pop_item(mut st)
+        } else if code == 13u8 {
+            let i = ps_pop_num(mut st).to_i64()
+            let n = st.len()
+            if i >= 0i64 && i.to_u64() < n {
+                let it = st[n - 1u64 - i.to_u64()]
+                st.push(it)
+            }
+        } else if code == 14u8 {
+            let j = ps_pop_num(mut st).to_i64()
+            let nn = ps_pop_num(mut st).to_i64()
+            let n = st.len()
+            if nn > 0i64 && nn.to_u64() <= n {
+                let cnt = nn.to_u64()
+                let base = n - cnt
+                let shift = j % nn
+                if shift < 0i64 { shift += nn }
+                let tmp: Vec<PsItem> = Vec.with_capacity(cnt)
+                for k in 0..cnt {
+                    let src = base + ((k.to_i64() - shift + nn) % nn).to_u64()
+                    tmp.push(st[src])
+                }
+                for k in 0..cnt { st[base + k] = tmp[k] }
+            }
+        } else if code == 15u8 {
+            let proc = ps_pop_item(mut st)
+            let cond = ps_pop_num(mut st)
+            if !proc.is_num && cond != 0.0 && proc.idx < prog.procs.len() {
+                let blk = prog.procs[proc.idx]
+                ps_run(prog, blk.view_of(), mut st)
+            }
+        } else if code == 16u8 {
+            let p2 = ps_pop_item(mut st)
+            let p1 = ps_pop_item(mut st)
+            let cond = ps_pop_num(mut st)
+            let chosen = if cond != 0.0 { p1 } else { p2 }
+            if !chosen.is_num && chosen.idx < prog.procs.len() {
+                let blk = prog.procs[chosen.idx]
+                ps_run(prog, blk.view_of(), mut st)
+            }
+        } else if code == 17u8 {
+            let b = ps_pop_num(mut st)
+            let a = ps_pop_num(mut st)
+            ps_push_num(mut st, if a == b { 1.0 } else { 0.0 })
+        } else if code == 18u8 {
+            let b = ps_pop_num(mut st)
+            let a = ps_pop_num(mut st)
+            ps_push_num(mut st, if a != b { 1.0 } else { 0.0 })
+        } else if code == 19u8 {
+            let b = ps_pop_num(mut st)
+            let a = ps_pop_num(mut st)
+            ps_push_num(mut st, if a > b { 1.0 } else { 0.0 })
+        } else if code == 20u8 {
+            let b = ps_pop_num(mut st)
+            let a = ps_pop_num(mut st)
+            ps_push_num(mut st, if a >= b { 1.0 } else { 0.0 })
+        } else if code == 21u8 {
+            let b = ps_pop_num(mut st)
+            let a = ps_pop_num(mut st)
+            ps_push_num(mut st, if a < b { 1.0 } else { 0.0 })
+        } else if code == 22u8 {
+            let b = ps_pop_num(mut st)
+            let a = ps_pop_num(mut st)
+            ps_push_num(mut st, if a <= b { 1.0 } else { 0.0 })
+        } else if code == 23u8 {
+            let b = ps_pop_num(mut st).to_i64()
+            let a = ps_pop_num(mut st).to_i64()
+            ps_push_num(mut st, (a & b).to_f64())
+        } else if code == 24u8 {
+            let b = ps_pop_num(mut st).to_i64()
+            let a = ps_pop_num(mut st).to_i64()
+            ps_push_num(mut st, (a | b).to_f64())
+        } else if code == 25u8 {
+            let a = ps_pop_num(mut st).to_i64()
+            ps_push_num(mut st, if a == 0i64 { 1.0 } else { 0.0 })
+        } else if code == 26u8 {
+            let b = ps_pop_num(mut st).to_i64()
+            let a = ps_pop_num(mut st).to_i64()
+            ps_push_num(mut st, (a ^ b).to_f64())
+        } else if code == 27u8 {
+            let sh = ps_pop_num(mut st).to_i64()
+            let a = ps_pop_num(mut st).to_i64()
+            if sh >= 0i64 { ps_push_num(mut st, (a << sh).to_f64()) }
+            else { ps_push_num(mut st, (a >> (-sh)).to_f64()) }
+        } else if code == 28u8 {
+            ps_push_num(mut st, 1.0)
+        } else if code == 29u8 {
+            ps_push_num(mut st, 0.0)
+        } else if code == 30u8 {
+            let n = ps_pop_num(mut st).to_i64()
+            if n > 0i64 {
+                let cnt = n.to_u64()
+                let len = st.len()
+                if cnt <= len {
+                    let start = len - cnt
+                    for k in 0..cnt { let it = st[start + k]; st.push(it) }
+                }
+            }
+        } else if code == 31u8 {
+            let a = ps_pop_num(mut st)
+            ps_push_num(mut st, std.f64.trunc(a))
+        } else if code == 32u8 {
+            let a = ps_pop_num(mut st)
+            ps_push_num(mut st, a)
+        } else if code == 33u8 {
+            let a = ps_pop_num(mut st)
+            ps_push_num(mut st, std.f64.floor(a))
+        } else if code == 34u8 {
+            let a = ps_pop_num(mut st)
+            ps_push_num(mut st, std.f64.ceil(a))
+        } else if code == 35u8 {
+            let a = ps_pop_num(mut st)
+            ps_push_num(mut st, std.f64.round(a))
+        } else if code == 36u8 {
+            let a = ps_pop_num(mut st)
+            ps_push_num(mut st, std.f64.trunc(a))
+        } else if code == 37u8 {
+            let a = ps_pop_num(mut st)
+            ps_push_num(mut st, std.f64.sin(a * std.f64.PI / 180.0))
+        } else if code == 38u8 {
+            let a = ps_pop_num(mut st)
+            ps_push_num(mut st, std.f64.cos(a * std.f64.PI / 180.0))
+        } else if code == 39u8 {
+            let b = ps_pop_num(mut st)
+            let a = ps_pop_num(mut st)
+            ps_push_num(mut st, std.f64.atan2(a, b) * 180.0 / std.f64.PI)
+        } else if code == 40u8 {
+            let b = ps_pop_num(mut st)
+            let a = ps_pop_num(mut st)
+            ps_push_num(mut st, std.f64.pow(a, b))
+        } else if code == 41u8 {
+            let a = ps_pop_num(mut st)
+            ps_push_num(mut st, std.f64.ln(a))
+        } else if code == 42u8 {
+            let a = ps_pop_num(mut st)
+            ps_push_num(mut st, std.f64.log10(a))
+        } else if code == 43u8 {
+            let b = ps_pop_num(mut st)
+            let a = ps_pop_num(mut st)
+            ps_push_num(mut st, std.f64.atan2(a, b) * 180.0 / std.f64.PI)
+        }
+    }
+}
+
+pub fn parse_function(data: [u8], mut doc: pdf.Doc, id: pdf.ObjId) -> PdfFunc fails { Error } {
+    let rid = resolve(data, mut doc, id)?
+    let dict: pdf.ObjId = match pdf.arena_get(doc.arena, rid) {
+        .Stream { dict, .. } => dict,
+        .Dict { .. } => rid,
+        _ => fail .Bad { msg: "function is not a dict/stream" }
+    }
+    let ftype: u64 = match dget(data, mut doc, dict, "FunctionType")? {
+        .Some(v) => match as_f64(data, mut doc, v)? { .Some(n) => n.to_u64(), .None => 2u64 },
+        .None => 2u64
+    }
+    let f = PdfFunc.empty()
+    f.kind = ftype.to_u8()
+    let dom_id = dget(data, mut doc, dict, "Domain")?
+    if dom_id is .Some(v) { f.domain = read_num_array(data, mut doc, v)? }
+    let range_id = dget(data, mut doc, dict, "Range")?
+    if range_id is .Some(v) { f.range = read_num_array(data, mut doc, v)? }
+    if ftype == 2u64 {
+        let c0_id = dget(data, mut doc, dict, "C0")?
+        if c0_id is .Some(v) { f.c0 = read_num_array(data, mut doc, v)? }
+        if f.c0.len() == 0u64 { f.c0 = [0.0] }
+        let c1_id = dget(data, mut doc, dict, "C1")?
+        if c1_id is .Some(v) { f.c1 = read_num_array(data, mut doc, v)? }
+        if f.c1.len() == 0u64 { f.c1 = [1.0] }
+        match dget(data, mut doc, dict, "N")? {
+            .Some(v) => match as_f64(data, mut doc, v)? { .Some(n) => f.n = n, .None => {} },
+            .None => {}
+        }
+    } else if ftype == 3u64 {
+        let bounds_id = dget(data, mut doc, dict, "Bounds")?
+        if bounds_id is .Some(v) { f.bounds = read_num_array(data, mut doc, v)? }
+        let enc_id = dget(data, mut doc, dict, "Encode")?
+        if enc_id is .Some(v) { f.encode = read_num_array(data, mut doc, v)? }
+        if f.encode.len() == 0u64 { f.encode = [0.0, 1.0] }
+        let fns = dget(data, mut doc, dict, "Functions")?
+        if fns is .Some(v) {
+            if as_array(data, mut doc, v)? is .Some(items) {
+                for it in items {
+                    f.funcs.push(parse_function(data, mut doc, it)?)
+                }
+            }
+        }
+    } else if ftype == 4u64 {
+        let bytes = decode_stream(data, mut doc, rid, 67_108_864u64)?
+        let procs: Vec<Vec<PsOp>> = Vec.with_capacity(4)
+        let ops: Vec<PsOp> = Vec.with_capacity(64)
+        let pos: u64 = 0u64
+        parse_ps_tokens(bytes, mut pos, mut procs, false, mut ops)?
+        f.prog = PsProg { ops: ops, procs: procs }
+        if f.prog.ops.len() == 1u64 && f.prog.ops[0].op == 200u8 {
+            let idx = f.prog.ops[0].idx
+            if idx < f.prog.procs.len() {
+                f.prog.ops = f.prog.procs[idx].clone()
+            }
+        }
+    } else if ftype == 0u64 {
+        let sz = dget(data, mut doc, dict, "Size")?
+        if sz is .Some(v) {
+            let arr = as_array(data, mut doc, v)?
+            if arr is .Some(items) {
+                for it in items { match as_i64(data, mut doc, it)? { .Some(n) => f.sampled_size.push(n.to_u64()), .None => {} } }
+            }
+        }
+        let bps = dget(data, mut doc, dict, "BitsPerSample")?
+        if bps is .Some(v) { match as_i64(data, mut doc, v)? { .Some(n) => f.sampled_bps = n.to_u64(), .None => {} } }
+        let enc = dget(data, mut doc, dict, "Encode")?
+        if enc is .Some(v) { f.sampled_encode = read_num_array(data, mut doc, v)? }
+        let dec = dget(data, mut doc, dict, "Decode")?
+        if dec is .Some(v) { f.sampled_decode = read_num_array(data, mut doc, v)? }
+        f.sampled_data = decode_stream(data, mut doc, rid, 67_108_864u64)?
+    } else {
+        fail .Bad { msg: "unsupported function type $ftype" }
+    }
+    f
+}
+
+fn func_out_size(f: PdfFunc) -> u64 {
+    if f.range.len() >= 2u64 { return f.range.len() / 2u64 }
+    if f.kind == 2u8 { return f.c0.len() }
+    if f.kind == 3u8 {
+        if f.funcs.len() > 0u64 { return func_out_size(f.funcs[0]) }
+    }
+    1u64
+}
+
+fn eval_ps_simple_rgb(f: PdfFunc, input: [f64]) -> Option<Color> {
+    for op in f.prog.ops {
+        if op.op == 200u8 || op.op == 201u8 || op.op == 202u8 { return .None }
+    }
+    let st: [f64; 64] = [0.0; 64]
+    let sp: u64 = 0u64
+    for i in 0..input.len() {
+        if sp >= 64u64 { return .None }
+        st[sp] = input[i]
+        sp += 1u64
+    }
+    for op in f.prog.ops {
+        let code = op.op
+        if code == 0u8 {
+            if sp >= 64u64 { return .None }
+            st[sp] = op.num
+            sp += 1u64
+        } else if code == 1u8 || code == 2u8 || code == 3u8 || code == 4u8 || code == 5u8 || code == 6u8 {
+            if sp < 2u64 { return .None }
+            let b = st[sp - 1u64]
+            let a = st[sp - 2u64]
+            sp -= 1u64
+            if code == 1u8 { st[sp - 1u64] = a + b }
+            else if code == 2u8 { st[sp - 1u64] = a - b }
+            else if code == 3u8 { st[sp - 1u64] = a * b }
+            else if code == 4u8 { st[sp - 1u64] = if b == 0.0 { 0.0 } else { a / b } }
+            else if code == 5u8 { st[sp - 1u64] = if b == 0.0 { 0.0 } else { std.f64.trunc(a / b) } }
+            else { st[sp - 1u64] = if b == 0.0 { 0.0 } else { a - std.f64.floor(a / b) * b } }
+        } else if code == 7u8 || code == 8u8 || code == 9u8 || code == 33u8 || code == 34u8 || code == 35u8 || code == 36u8 || code == 37u8 || code == 38u8 || code == 41u8 || code == 42u8 {
+            if sp < 1u64 { return .None }
+            let a = st[sp - 1u64]
+            if code == 7u8 { st[sp - 1u64] = -a }
+            else if code == 8u8 { st[sp - 1u64] = std.f64.abs(a) }
+            else if code == 9u8 { st[sp - 1u64] = if a < 0.0 { 0.0 } else { std.f64.sqrt(a) } }
+            else if code == 33u8 { st[sp - 1u64] = std.f64.floor(a) }
+            else if code == 34u8 { st[sp - 1u64] = std.f64.ceil(a) }
+            else if code == 35u8 { st[sp - 1u64] = std.f64.round(a) }
+            else if code == 36u8 { st[sp - 1u64] = std.f64.trunc(a) }
+            else if code == 37u8 { st[sp - 1u64] = std.f64.sin(a * std.f64.PI / 180.0) }
+            else if code == 38u8 { st[sp - 1u64] = std.f64.cos(a * std.f64.PI / 180.0) }
+            else if code == 41u8 { st[sp - 1u64] = std.f64.ln(a) }
+            else { st[sp - 1u64] = std.f64.log10(a) }
+        } else if code == 10u8 {
+            if sp < 1u64 || sp >= 64u64 { return .None }
+            st[sp] = st[sp - 1u64]
+            sp += 1u64
+        } else if code == 11u8 {
+            if sp < 2u64 { return .None }
+            let t = st[sp - 1u64]
+            st[sp - 1u64] = st[sp - 2u64]
+            st[sp - 2u64] = t
+        } else if code == 12u8 {
+            if sp < 1u64 { return .None }
+            sp -= 1u64
+        } else if code == 14u8 {
+            if sp < 2u64 { return .None }
+            let j = st[sp - 1u64].to_i64()
+            let nn = st[sp - 2u64].to_i64()
+            sp -= 2u64
+            if nn > 0i64 && nn.to_u64() <= sp {
+                let cnt = nn.to_u64()
+                let base = sp - cnt
+                let shift = j % nn
+                if shift < 0i64 { shift += nn }
+                let tmp: [f64; 64] = [0.0; 64]
+                for k in 0..cnt {
+                    let src = base + ((k.to_i64() - shift + nn) % nn).to_u64()
+                    tmp[k] = st[src]
+                }
+                for k in 0..cnt { st[base + k] = tmp[k] }
+            }
+        } else if code == 13u8 {
+            if sp < 1u64 { return .None }
+            let i = st[sp - 1u64].to_i64()
+            sp -= 1u64
+            if i >= 0i64 && i.to_u64() < sp {
+                st[sp] = st[sp - 1u64 - i.to_u64()]
+                sp += 1u64
+            } else { return .None }
+        } else if code == 30u8 {
+            if sp < 1u64 { return .None }
+            let n = st[sp - 1u64].to_i64()
+            sp -= 1u64
+            if n > 0i64 && n.to_u64() <= sp {
+                let cnt = n.to_u64()
+                let base = sp - cnt
+                if sp + cnt > 64u64 { return .None }
+                for k in 0..cnt { st[sp + k] = st[base + k] }
+                sp += cnt
+            }
+        } else if code == 28u8 {
+            if sp >= 64u64 { return .None }
+            st[sp] = 1.0
+            sp += 1u64
+        } else if code == 29u8 {
+            if sp >= 64u64 { return .None }
+            st[sp] = 0.0
+            sp += 1u64
+        } else if code == 43u8 {
+            if sp < 2u64 { return .None }
+            let b = st[sp - 1u64]
+            let a = st[sp - 2u64]
+            sp -= 1u64
+            st[sp - 1u64] = std.f64.atan2(a, b) * 180.0 / std.f64.PI
+        } else if code >= 17u8 && code <= 27u8 {
+            if sp < 2u64 { return .None }
+            let b = st[sp - 1u64]
+            let a = st[sp - 2u64]
+            sp -= 1u64
+            if code == 17u8 { st[sp - 1u64] = if a == b { 1.0 } else { 0.0 } }
+            else if code == 18u8 { st[sp - 1u64] = if a != b { 1.0 } else { 0.0 } }
+            else if code == 19u8 { st[sp - 1u64] = if a > b { 1.0 } else { 0.0 } }
+            else if code == 20u8 { st[sp - 1u64] = if a >= b { 1.0 } else { 0.0 } }
+            else if code == 21u8 { st[sp - 1u64] = if a < b { 1.0 } else { 0.0 } }
+            else if code == 22u8 { st[sp - 1u64] = if a <= b { 1.0 } else { 0.0 } }
+            else if code == 23u8 { st[sp - 1u64] = (a.to_i64() & b.to_i64()).to_f64() }
+            else if code == 24u8 { st[sp - 1u64] = (a.to_i64() | b.to_i64()).to_f64() }
+            else if code == 26u8 { st[sp - 1u64] = (a.to_i64() ^ b.to_i64()).to_f64() }
+            else if code == 27u8 {
+                let sh = b.to_i64()
+                let av = a.to_i64()
+                if sh >= 0i64 { st[sp - 1u64] = (av << sh).to_f64() }
+                else { st[sp - 1u64] = (av >> (-sh)).to_f64() }
+            }
+        } else if code == 25u8 {
+            if sp < 1u64 { return .None }
+            let a = st[sp - 1u64].to_i64()
+            st[sp - 1u64] = if a == 0i64 { 1.0 } else { 0.0 }
+        } else if code == 31u8 || code == 32u8 {
+            // cvi/cvr: integer truncation / float identity on our f64 stack
+            if sp < 1u64 { return .None }
+            if code == 31u8 { st[sp - 1u64] = std.f64.trunc(st[sp - 1u64]) }
+        } else if code == 40u8 {
+            if sp < 2u64 { return .None }
+            let b = st[sp - 1u64]
+            let a = st[sp - 2u64]
+            sp -= 1u64
+            st[sp - 1u64] = std.f64.pow(a, b)
+        } else if code == 39u8 {
+            if sp < 2u64 { return .None }
+            let b = st[sp - 1u64]
+            let a = st[sp - 2u64]
+            sp -= 1u64
+            st[sp - 1u64] = std.f64.atan2(a, b) * 180.0 / std.f64.PI
+        } else {
+            return .None
+        }
+    }
+    let nout = func_out_size(f)
+    if nout != 3u64 || sp < 3u64 { return .None }
+    let r = clamp01(st[sp - 3u64])
+    let g = clamp01(st[sp - 2u64])
+    let b = clamp01(st[sp - 1u64])
+    .Some(Color.new(r, g, b))
+}
+
+fn eval_ps(f: PdfFunc, input: [f64], mut out: Vec<f64>) {
+    let st: Vec<PsItem> = Vec.with_capacity(32)
+    for i in 0..input.len() { ps_push_num(mut st, input[i]) }
+    ps_run(f.prog, f.prog.ops.view_of(), mut st)
+    let nout = func_out_size(f)
+    let len = st.len()
+    for k in 0..nout {
+        if len >= nout && len > 0u64 {
+            let it = st[len - nout + k]
+            out.push(if it.is_num { it.num } else { 0.0 })
+        } else {
+            out.push(0.0)
+        }
+    }
+}
+
+fn sampled_get(f: PdfFunc, idx: u64, c: u64) -> f64 {
+    let nout = func_out_size(f)
+    let m = f.sampled_data.len()
+    let bps = f.sampled_bps
+    if bps == 8u64 {
+        let pos = idx * nout + c
+        if pos < m { return f.sampled_data[pos].to_f64() / 255.0 }
+        0.0
+    } else if bps == 16u64 {
+        let pos = (idx * nout + c) * 2u64
+        if pos + 1u64 < m {
+            let v = f.sampled_data[pos].to_u64() * 256u64 + f.sampled_data[pos + 1u64].to_u64()
+            return v.to_f64() / 65535.0
+        }
+        0.0
+    } else { 0.0 }
+}
+
+fn eval_func_into(f: PdfFunc, input: [f64], mut out: Vec<f64>) fails { Error } {
+    if f.kind == 2u8 {
+        let nout = func_out_size(f)
+        let t: f64 = 0.0
+        if input.len() > 0u64 {
+            let d0 = if f.domain.len() >= 2u64 { f.domain[0] } else { 0.0 }
+            let d1 = if f.domain.len() >= 2u64 { f.domain[1] } else { 1.0 }
+            t = if d1 == d0 { 0.0 } else { (input[0] - d0) / (d1 - d0) }
+            t = clamp01(t)
+        }
+        for i in 0..nout {
+            let c0 = if i < f.c0.len() { f.c0[i] } else { 0.0 }
+            let c1 = if i < f.c1.len() { f.c1[i] } else { 1.0 }
+            let v = if f.n == 1.0 { c0 + t * (c1 - c0) } else { c0 + std.f64.pow(t, f.n) * (c1 - c0) }
+            out.push(v)
+        }
+        return
+    }
+    if f.kind == 3u8 {
+        let k = f.funcs.len()
+        if k == 0u64 { return }
+        let x = if input.len() > 0u64 { input[0] } else { 0.0 }
+        let d0 = if f.domain.len() >= 2u64 { f.domain[0] } else { 0.0 }
+        let d1 = if f.domain.len() >= 2u64 { f.domain[1] } else { 1.0 }
+        let seg: u64 = 0u64
+        while seg < k - 1u64 && seg < f.bounds.len() && x >= f.bounds[seg] { seg += 1u64 }
+        let lo = if seg == 0u64 { d0 } else if seg - 1u64 < f.bounds.len() { f.bounds[seg - 1u64] } else { d0 }
+        let hi = if seg < f.bounds.len() { f.bounds[seg] } else { d1 }
+        let e0 = if seg * 2u64 + 1u64 < f.encode.len() { f.encode[seg * 2u64] } else { 0.0 }
+        let e1 = if seg * 2u64 + 1u64 < f.encode.len() { f.encode[seg * 2u64 + 1u64] } else { 1.0 }
+        let u = if hi == lo { 0.0 } else { (x - lo) / (hi - lo) }
+        let enc = e0 + clamp01(u) * (e1 - e0)
+        eval_func_into(f.funcs[seg], [enc], mut out)?
+        return
+    }
+    if f.kind == 4u8 {
+        eval_ps(f, input, mut out)
+        return
+    }
+    if f.kind == 0u64 {
+        // sampled function: multilinear in 1D or 2D (common cases)
+        let nout = func_out_size(f)
+        let m = f.sampled_data.len()
+        if m == 0u64 { return }
+        if f.sampled_size.len() == 1u64 {
+            let size = f.sampled_size[0]
+            let d0 = if f.domain.len() >= 2u64 { f.domain[0] } else { 0.0 }
+            let d1 = if f.domain.len() >= 2u64 { f.domain[1] } else { 1.0 }
+            let x = if input.len() > 0u64 { input[0] } else { 0.0 }
+            let e0 = if f.sampled_encode.len() >= 2u64 { f.sampled_encode[0] } else { 0.0 }
+            let e1 = if f.sampled_encode.len() >= 2u64 { f.sampled_encode[1] } else { 1.0 }
+            let u = e0 + clamp01((x - d0) / (d1 - d0)) * (e1 - e0)
+            let xx = clamp01(u) * (size - 1u64).to_f64()
+            let i0 = std.f64.floor(xx).to_u64()
+            let i1 = std.num.min<u64>(i0 + 1u64, size - 1u64)
+            let frac = xx - i0.to_f64()
+            for c in 0..nout {
+                let a = sampled_get(f, i0, c)
+                let b = sampled_get(f, i1, c)
+                let v = a + (b - a) * frac
+                let dd = if 2u64 * c + 1u64 < f.sampled_decode.len() { f.sampled_decode[2u64 * c] } else { 0.0 }
+                let de = if 2u64 * c + 1u64 < f.sampled_decode.len() { f.sampled_decode[2u64 * c + 1u64] } else { 1.0 }
+                v = dd + v * (de - dd)
+                out.push(v)
+            }
+        } else if f.sampled_size.len() == 2u64 {
+            let s0 = f.sampled_size[0]
+            let s1 = f.sampled_size[1]
+            let u0 = 0.5
+            let u1 = 0.5
+            if input.len() >= 2u64 {
+                let d0 = if f.domain.len() >= 2u64 { f.domain[0] } else { 0.0 }
+                let d1 = if f.domain.len() >= 2u64 { f.domain[1] } else { 1.0 }
+                let d2 = if f.domain.len() >= 4u64 { f.domain[2] } else { 0.0 }
+                let d3 = if f.domain.len() >= 4u64 { f.domain[3] } else { 1.0 }
+                let e0 = if f.sampled_encode.len() >= 2u64 { f.sampled_encode[0] } else { 0.0 }
+                let f0 = if f.sampled_encode.len() >= 2u64 { f.sampled_encode[1] } else { 1.0 }
+                let e1 = if f.sampled_encode.len() >= 4u64 { f.sampled_encode[2] } else { 0.0 }
+                let f1 = if f.sampled_encode.len() >= 4u64 { f.sampled_encode[3] } else { 1.0 }
+                u0 = clamp01(e0 + clamp01((input[0] - d0) / (d1 - d0)) * (f0 - e0))
+                u1 = clamp01(e1 + clamp01((input[1] - d2) / (d3 - d2)) * (f1 - e1))
+            }
+            let x = u0 * (s0 - 1u64).to_f64()
+            let y = u1 * (s1 - 1u64).to_f64()
+            let i0 = std.f64.floor(x).to_u64()
+            let j0 = std.f64.floor(y).to_u64()
+            let i1 = std.num.min<u64>(i0 + 1u64, s0 - 1u64)
+            let j1 = std.num.min<u64>(j0 + 1u64, s1 - 1u64)
+            let fx = x - i0.to_f64()
+            let fy = y - j0.to_f64()
+            for c in 0..nout {
+                let a00 = sampled_get(f, j0 * s0 + i0, c)
+                let a10 = sampled_get(f, j0 * s0 + i1, c)
+                let a01 = sampled_get(f, j1 * s0 + i0, c)
+                let a11 = sampled_get(f, j1 * s0 + i1, c)
+                let v0 = a00 + (a10 - a00) * fx
+                let v1 = a01 + (a11 - a01) * fx
+                let v = v0 + (v1 - v0) * fy
+                let dd = if 2u64 * c + 1u64 < f.sampled_decode.len() { f.sampled_decode[2u64 * c] } else { 0.0 }
+                let de = if 2u64 * c + 1u64 < f.sampled_decode.len() { f.sampled_decode[2u64 * c + 1u64] } else { 1.0 }
+                v = dd + v * (de - dd)
+                out.push(v)
+            }
+        }
+        return
+    }
+    fail .Bad { msg: "unsupported function" }
+}
+
+pub fn eval_function(f: PdfFunc, input: [f64]) -> Vec<f64> fails { Error } {
+    let out: Vec<f64> = Vec.with_capacity(4)
+    eval_func_into(f, input, mut out)?
+    out
+}
+
+pub struct ColorSpace {
+    pub kind: u8,
+    pub ncomp: u64,
+    pub alt: Vec<ColorSpace>,
+    pub hival: u64,
+    pub lookup: Vec<u8>,
+    pub func: PdfFunc,
+    pub white: Vec<f64>,
+    pub range: Vec<f64>,
+    pub gamma: Vec<f64>,
+    pub matrix: Vec<f64>
+}
+
+pub fn ColorSpace.gray() -> ColorSpace {
+    ColorSpace {
+        kind: 0u8, ncomp: 1u64, alt: [], hival: 0u64, lookup: [], func: PdfFunc.empty(),
+        white: [], range: [], gamma: [], matrix: []
+    }
+}
+
+pub fn ColorSpace.rgb() -> ColorSpace {
+    ColorSpace {
+        kind: 1u8, ncomp: 3u64, alt: [], hival: 0u64, lookup: [], func: PdfFunc.empty(),
+        white: [], range: [], gamma: [], matrix: []
+    }
+}
+
+pub fn ColorSpace.cmyk() -> ColorSpace {
+    ColorSpace {
+        kind: 2u8, ncomp: 4u64, alt: [], hival: 0u64, lookup: [], func: PdfFunc.empty(),
+        white: [], range: [], gamma: [], matrix: []
+    }
+}
+
+pub fn ColorSpace.pattern() -> ColorSpace {
+    ColorSpace {
+        kind: 7u8, ncomp: 0u64, alt: [], hival: 0u64, lookup: [], func: PdfFunc.empty(),
+        white: [], range: [], gamma: [], matrix: []
+    }
+}
+
+fn cs_by_name(name: str) -> Option<ColorSpace> {
+    if name == "DeviceGray" || name == "G" || name == "CalGray" { return .Some(ColorSpace.gray()) }
+    if name == "DeviceRGB" || name == "RGB" || name == "CalRGB" { return .Some(ColorSpace.rgb()) }
+    if name == "DeviceCMYK" || name == "CMYK" { return .Some(ColorSpace.cmyk()) }
+    if name == "Pattern" { return .Some(ColorSpace.pattern()) }
+    .None
+}
+
+fn parse_lab_dict(data: [u8], mut doc: pdf.Doc, dict_id: pdf.ObjId, mut cs: ColorSpace) fails { Error } {
+    cs.kind = 6u8
+    cs.ncomp = 3u64
+    let wp = dget(data, mut doc, dict_id, "WhitePoint")?
+    if wp is .Some(v) { cs.white = read_num_array(data, mut doc, v)? }
+    let rg = dget(data, mut doc, dict_id, "Range")?
+    if rg is .Some(v) { cs.range = read_num_array(data, mut doc, v)? }
+}
+
+pub fn parse_colorspace(data: [u8], mut doc: pdf.Doc, id: pdf.ObjId) -> ColorSpace fails { Error } {
+    let rid = resolve(data, mut doc, id)?
+    match pdf.arena_get(doc.arena, rid) {
+        .Name(sp) => {
+            let name = pdf.span_to_str_lossy(data, doc.arena.pool.view_of(), doc.objstm_pool.view_of(), sp)
+            match cs_by_name(name) {
+                .Some(cs) => cs,
+                .None => ColorSpace.gray()
+            }
+        },
+        .Array { .. } => {
+            let .Some(items) = as_array(data, mut doc, rid)? else { return ColorSpace.gray() }
+            if items.len() == 0u64 { return ColorSpace.gray() }
+            let .Some(fname) = as_name(data, mut doc, items[0])? else { return ColorSpace.gray() }
+            if fname == "Indexed" || fname == "I" {
+                let cs = ColorSpace.gray()
+                cs.kind = 3u8
+                cs.ncomp = 1u64
+                if items.len() >= 2u64 { cs.alt.push(parse_colorspace(data, mut doc, items[1])?) }
+                if items.len() >= 3u64 { match as_i64(data, mut doc, items[2])? { .Some(n) => cs.hival = n.to_u64(), .None => {} } }
+                if items.len() >= 4u64 {
+                    match as_bytes(data, mut doc, items[3])? {
+                        .Some(b) => cs.lookup = b,
+                        .None => {
+                            // lookup may be a stream
+                            if as_stream(data, mut doc, items[3])? is .Some(_) {
+                                cs.lookup = decode_stream(data, mut doc, items[3], 16_777_216u64)?
+                            }
+                        }
+                    }
+                }
+                return cs
+            }
+            if fname == "Separation" {
+                let cs = ColorSpace.gray()
+                cs.kind = 4u8
+                cs.ncomp = 1u64
+                if items.len() >= 3u64 { cs.alt.push(parse_colorspace(data, mut doc, items[2])?) }
+                if items.len() >= 4u64 { cs.func = parse_function(data, mut doc, items[3])? }
+                return cs
+            }
+            if fname == "DeviceN" {
+                let cs = ColorSpace.gray()
+                cs.kind = 5u8
+                let n: u64 = 1u64
+                if items.len() >= 2u64 {
+                    if as_array(data, mut doc, items[1])? is .Some(names) { n = names.len() }
+                }
+                cs.ncomp = n
+                if items.len() >= 3u64 { cs.alt.push(parse_colorspace(data, mut doc, items[2])?) }
+                if items.len() >= 4u64 { cs.func = parse_function(data, mut doc, items[3])? }
+                return cs
+            }
+            if fname == "ICCBased" {
+                let n: u64 = 1u64
+                if items.len() >= 2u64 {
+                    if as_stream(data, mut doc, items[1])? is .Some((d, _, _, _)) {
+                        if dget(data, mut doc, d, "N")? is .Some(v) {
+                            match as_i64(data, mut doc, v)? { .Some(k) => n = k.to_u64(), .None => {} }
+                        }
+                    }
+                }
+                if n == 4u64 { return ColorSpace.cmyk() }
+                if n == 3u64 { return ColorSpace.rgb() }
+                return ColorSpace.gray()
+            }
+            if fname == "Lab" {
+                let cs = ColorSpace.gray()
+                cs.kind = 6u8
+                cs.ncomp = 3u64
+                if items.len() >= 2u64 {
+                    // dictionary or array params
+                    if as_stream(data, mut doc, items[1])? is .Some((d, _, _, _)) {
+                        parse_lab_dict(data, mut doc, d, mut cs)?
+                    } else {
+                        // could be [/Lab [wp...] [range...]]
+                        let rid2 = resolve(data, mut doc, items[1])?
+                        match pdf.arena_get(doc.arena, rid2) {
+                            .Dict { .. } => parse_lab_dict(data, mut doc, rid2, mut cs)?,
+                            _ => {}
+                        }
+                    }
+                }
+                return cs
+            }
+            if fname == "Pattern" {
+                let cs = ColorSpace.pattern()
+                if items.len() >= 2u64 { cs.alt.push(parse_colorspace(data, mut doc, items[1])?) }
+                return cs
+            }
+            match cs_by_name(fname) {
+                .Some(cs) => cs,
+                .None => ColorSpace.gray()
+            }
+        },
+        .Stream { dict, .. } => parse_colorspace(data, mut doc, dict)?,
+        _ => ColorSpace.gray()
+    }
+}
+
+pub fn cs_components(cs: ColorSpace) -> u64 {
+    cs.ncomp
+}
+
+fn lab_inv(t: f64) -> f64 {
+    let t3 = t * t * t
+    if t3 > 0.008856 { t3 } else { (t - 16.0 / 116.0) / 7.787 }
+}
+
+fn lab_gamma(v: f64) -> f64 {
+    if v <= 0.0031308 { 12.92 * v } else { 1.055 * std.f64.pow(v, 1.0 / 2.4) - 0.055 }
+}
+
+fn lab_to_rgb(cs: ColorSpace, comps: [f64], mut out: Vec<f64>) {
+    let l = 0.0
+    let a = 0.0
+    let b = 0.0
+    if comps.len() >= 1u64 { l = comps[0] }
+    if comps.len() >= 2u64 { a = comps[1] }
+    if comps.len() >= 3u64 { b = comps[2] }
+    if l > 100.0 { l = 100.0 }
+    // L in 0..100, a,b in range
+    let fy = (l + 16.0) / 116.0
+    let fx = fy + a / 500.0
+    let fz = fy - b / 200.0
+    let x = lab_inv(fx)
+    let y = lab_inv(fy)
+    let z = lab_inv(fz)
+    let wx = 0.9505
+    let wy = 1.0
+    let wz = 1.089
+    if cs.white.len() >= 3u64 {
+        wx = cs.white[0]
+        wy = cs.white[1]
+        wz = cs.white[2]
+    }
+    let xr = x * wx
+    let yr = y * wy
+    let zr = z * wz
+    let r = xr * 3.2406 - yr * 1.5372 - zr * 0.4986
+    let g = -xr * 0.9689 + yr * 1.8758 + zr * 0.0415
+    let bl = xr * 0.0557 - yr * 0.2040 + zr * 1.0570
+    if r < 0.0 { r = 0.0 }
+    if g < 0.0 { g = 0.0 }
+    if bl < 0.0 { bl = 0.0 }
+    out.push(clamp01(lab_gamma(r)))
+    out.push(clamp01(lab_gamma(g)))
+    out.push(clamp01(lab_gamma(bl)))
+}
+
+fn cs_to_rgb_impl(cs: ColorSpace, comps: [f64], mut out: Vec<f64>) fails { Error } {
+    if cs.kind == 0u8 {
+        let v = if comps.len() > 0u64 { clamp01(comps[0]) } else { 0.0 }
+        out.push(v)
+        out.push(v)
+        out.push(v)
+        return
+    }
+    if cs.kind == 1u8 {
+        let r = if comps.len() > 0u64 { clamp01(comps[0]) } else { 0.0 }
+        let g = if comps.len() > 1u64 { clamp01(comps[1]) } else { 0.0 }
+        let b = if comps.len() > 2u64 { clamp01(comps[2]) } else { 0.0 }
+        out.push(r)
+        out.push(g)
+        out.push(b)
+        return
+    }
+    if cs.kind == 2u8 {
+        let c = if comps.len() > 0u64 { clamp01(comps[0]) } else { 0.0 }
+        let m = if comps.len() > 1u64 { clamp01(comps[1]) } else { 0.0 }
+        let y = if comps.len() > 2u64 { clamp01(comps[2]) } else { 0.0 }
+        let k = if comps.len() > 3u64 { clamp01(comps[3]) } else { 0.0 }
+        out.push((1.0 - c) * (1.0 - k))
+        out.push((1.0 - m) * (1.0 - k))
+        out.push((1.0 - y) * (1.0 - k))
+        return
+    }
+    if cs.kind == 3u8 {
+        let idx = if comps.len() > 0u64 { comps[0] } else { 0.0 }
+        let hi = cs.hival.to_f64()
+        let ii = clamp01(if hi == 0.0 { 0.0 } else { idx / hi })
+        let n = std.f64.floor(ii * hi + 0.5).to_i64()
+        let comp = if n < 0i64 { 0u64 } else if n.to_u64() > cs.hival { cs.hival } else { n.to_u64() }
+        let base = if cs.alt.len() > 0u64 { cs.alt[0].clone() } else { ColorSpace.rgb() }
+        let nc = base.ncomp
+        let tmp: Vec<f64> = Vec.with_capacity(nc)
+        let off = comp * nc
+        for k in 0..nc {
+            let bi = off + k
+            let v = if bi < cs.lookup.len() { cs.lookup[bi].to_f64() / 255.0 } else { 0.0 }
+            tmp.push(v)
+        }
+        cs_to_rgb_impl(base, tmp.view_of(), mut out)?
+        return
+    }
+    if cs.kind == 4u8 {
+        let t = if comps.len() > 0u64 { comps[0] } else { 0.0 }
+        let vals = eval_function(cs.func, [t])?
+        let base = if cs.alt.len() > 0u64 { cs.alt[0].clone() } else { ColorSpace.rgb() }
+        cs_to_rgb_impl(base, vals.view_of(), mut out)?
+        return
+    }
+    if cs.kind == 5u8 {
+        let vals = eval_function(cs.func, comps)?
+        let base = if cs.alt.len() > 0u64 { cs.alt[0].clone() } else { ColorSpace.rgb() }
+        cs_to_rgb_impl(base, vals.view_of(), mut out)?
+        return
+    }
+    if cs.kind == 6u8 {
+        // normalize L 0..100, a/b -128..127
+        let l = if comps.len() > 0u64 { comps[0] } else { 0.0 }
+        let a = if comps.len() > 1u64 { comps[1] } else { 0.0 }
+        let b = if comps.len() > 2u64 { comps[2] } else { 0.0 }
+        lab_to_rgb(cs, [l, a, b], mut out)
+        return
+    }
+    let v = if comps.len() > 0u64 { clamp01(comps[0]) } else { 0.0 }
+    out.push(v)
+    out.push(v)
+    out.push(v)
+}
+
+fn cs_to_rgb_try(cs: ColorSpace, comps: [f64], mut out: Vec<f64>) -> bool {
+    cs_to_rgb_impl(cs, comps, mut out) catch { Error.Bad { .. } => return false, Error.Pdf { .. } => return false }
+    true
+}
+
+pub fn cs_to_rgb(cs: ColorSpace, comps: [f64]) -> (f64, f64, f64) {
+    let out: Vec<f64> = Vec.with_capacity(3)
+    let _ = cs_to_rgb_try(cs, comps, mut out)
+    let r = if out.len() > 0u64 { clamp01(out[0]) } else { 0.0 }
+    let g = if out.len() > 1u64 { clamp01(out[1]) } else { 0.0 }
+    let b = if out.len() > 2u64 { clamp01(out[2]) } else { 0.0 }
+    (r, g, b)
+}
+
+pub struct Shading {
+    pub kind: u64,
+    pub cs: ColorSpace,
+    pub coords: Vec<f64>,
+    pub extend: Vec<bool>,
+    pub func: PdfFunc,
+    pub domain: Vec<f64>,
+    pub background: Vec<f64>,
+    pub matrix: Matrix,
+    pub bits_coord: u64,
+    pub bits_comp: u64,
+    pub bits_flag: u64,
+    pub vertices_per_row: u64,
+    pub decode_mesh: Vec<f64>,
+    pub mesh_data: Vec<u8>
+}
+
+pub fn parse_shading(data: [u8], mut doc: pdf.Doc, id: pdf.ObjId) -> Shading fails { Error } {
+    let rid = resolve(data, mut doc, id)?
+    let dict = match pdf.arena_get(doc.arena, rid) {
+        .Stream { dict, .. } => dict,
+        .Dict { .. } => rid,
+        _ => fail .Bad { msg: "shading is not a dict" }
+    }
+    let kind: u64 = match dget(data, mut doc, dict, "ShadingType")? {
+        .Some(v) => match as_i64(data, mut doc, v)? { .Some(n) => n.to_u64(), .None => 1u64 },
+        .None => 1u64
+    }
+    let cs = match dget(data, mut doc, dict, "ColorSpace")? {
+        .Some(v) => parse_colorspace(data, mut doc, v)?,
+        .None => ColorSpace.rgb()
+    }
+    let coords = match dget(data, mut doc, dict, "Coords")? {
+        .Some(v) => read_num_array(data, mut doc, v)?,
+        .None => []
+    }
+    let ext: Vec<bool> = Vec.with_capacity(2)
+    match dget(data, mut doc, dict, "Extend")? {
+        .Some(v) => {
+            if as_array(data, mut doc, v)? is .Some(items) {
+                for it in items {
+                    match as_bool(data, mut doc, it)? { .Some(b) => ext.push(b), .None => ext.push(false) }
+                }
+            }
+        },
+        .None => { ext.push(false); ext.push(false) }
+    }
+    if ext.len() < 2u64 { ext.push(false) }
+    let func = match dget(data, mut doc, dict, "Function")? {
+        .Some(v) => parse_function(data, mut doc, v)?,
+        .None => PdfFunc.empty()
+    }
+    let domain: Vec<f64> = match dget(data, mut doc, dict, "Domain")? {
+        .Some(v) => read_num_array(data, mut doc, v)?,
+        .None => [0.0, 1.0, 0.0, 1.0]
+    }
+    let background = match dget(data, mut doc, dict, "Background")? {
+        .Some(v) => read_num_array(data, mut doc, v)?,
+        .None => []
+    }
+    let mat = match dget(data, mut doc, dict, "Matrix")? {
+        .Some(v) => {
+            let nums = read_num_array(data, mut doc, v)?
+            if nums.len() >= 6u64 {
+                Matrix { a: nums[0], b: nums[1], c: nums[2], d: nums[3], e: nums[4], f: nums[5] }
+            } else { Matrix.identity() }
+        },
+        .None => Matrix.identity()
+    }
+    let bits_coord = match dget(data, mut doc, dict, "BitsPerCoordinate")? { .Some(v) => match as_i64(data, mut doc, v)? { .Some(n) => n.to_u64(), .None => 16u64 }, .None => 16u64 }
+    let bits_comp = match dget(data, mut doc, dict, "BitsPerComponent")? { .Some(v) => match as_i64(data, mut doc, v)? { .Some(n) => n.to_u64(), .None => 8u64 }, .None => 8u64 }
+    let bits_flag = match dget(data, mut doc, dict, "BitsPerFlag")? { .Some(v) => match as_i64(data, mut doc, v)? { .Some(n) => n.to_u64(), .None => 8u64 }, .None => 8u64 }
+    let vertices_per_row = match dget(data, mut doc, dict, "VerticesPerRow")? { .Some(v) => match as_i64(data, mut doc, v)? { .Some(n) => n.to_u64(), .None => 0u64 }, .None => 0u64 }
+    let decode_mesh = match dget(data, mut doc, dict, "Decode")? { .Some(v) => read_num_array(data, mut doc, v)?, .None => [] }
+    let mesh_data: Vec<u8> = if kind >= 4u64 && kind <= 7u64 { decode_stream(data, mut doc, rid, 134_217_728u64)? } else { [] }
+    Shading { kind: kind, cs: cs, coords: coords, extend: ext, func: func, domain: domain, background: background, matrix: mat, bits_coord: bits_coord, bits_comp: bits_comp, bits_flag: bits_flag, vertices_per_row: vertices_per_row, decode_mesh: decode_mesh, mesh_data: mesh_data }
+}
+
+/// Evaluate the shading at user-space point (x, y). Returns None if uncoloured.
+pub fn eval_shading(sh: Shading, x: f64, y: f64) -> Option<Color> fails { Error } {
+    let t: f64 = 0.0
+    let ok = true
+    if sh.kind == 1u64 {
+        let x0 = if sh.domain.len() >= 1u64 { sh.domain[0] } else { 0.0 }
+        let x1 = if sh.domain.len() >= 2u64 { sh.domain[1] } else { 1.0 }
+        let y0 = if sh.domain.len() >= 3u64 { sh.domain[2] } else { 0.0 }
+        let y1 = if sh.domain.len() >= 4u64 { sh.domain[3] } else { 1.0 }
+        if x < x0 || x > x1 || y < y0 || y > y1 {
+            if sh.background.len() > 0u64 {
+                let (r, g, b) = cs_to_rgb(sh.cs, sh.background.view_of())
+                return .Some(Color.new(r, g, b))
+            }
+            return .None
+        }
+        if sh.cs.kind == 1u8 && sh.func.kind == 4u8 {
+            if eval_ps_simple_rgb(sh.func, [x, y]) is .Some(col) { return .Some(col) }
+        }
+        let vals = eval_function(sh.func, [x, y])?
+        let (r, g, b) = cs_to_rgb(sh.cs, vals.view_of())
+        return .Some(Color.new(r, g, b))
+    } else if sh.kind == 2u64 {
+        let x0 = if sh.coords.len() >= 1u64 { sh.coords[0] } else { 0.0 }
+        let y0 = if sh.coords.len() >= 2u64 { sh.coords[1] } else { 0.0 }
+        let x1 = if sh.coords.len() >= 3u64 { sh.coords[2] } else { 1.0 }
+        let y1 = if sh.coords.len() >= 4u64 { sh.coords[3] } else { 0.0 }
+        let dx = x1 - x0
+        let dy = y1 - y0
+        let den = dx * dx + dy * dy
+        if den == 0.0 { ok = false } else {
+            t = ((x - x0) * dx + (y - y0) * dy) / den
+            if t < 0.0 { if sh.extend.len() > 0u64 && sh.extend[0] { t = 0.0 } else { ok = false } }
+            if t > 1.0 { if sh.extend.len() > 1u64 && sh.extend[1] { t = 1.0 } else { ok = false } }
+        }
+    } else if sh.kind == 3u64 {
+        let x0 = if sh.coords.len() >= 1u64 { sh.coords[0] } else { 0.0 }
+        let y0 = if sh.coords.len() >= 2u64 { sh.coords[1] } else { 0.0 }
+        let r0 = if sh.coords.len() >= 3u64 { sh.coords[2] } else { 0.0 }
+        let x1 = if sh.coords.len() >= 4u64 { sh.coords[3] } else { 1.0 }
+        let y1 = if sh.coords.len() >= 5u64 { sh.coords[4] } else { 0.0 }
+        let r1 = if sh.coords.len() >= 6u64 { sh.coords[5] } else { 1.0 }
+        let dx = x1 - x0
+        let dy = y1 - y0
+        let dr = r1 - r0
+        let px = x - x0
+        let py = y - y0
+        let a = dx * dx + dy * dy - dr * dr
+        let b = -2.0 * (px * dx + py * dy + r0 * dr)
+        let cc = px * px + py * py - r0 * r0
+        if std.f64.abs(a) < 1e-12 {
+            if std.f64.abs(b) < 1e-12 { ok = false } else {
+                t = -cc / b
+                if t < 0.0 || t > 1.0 { ok = false }
+            }
+        } else {
+            let disc = b * b - 4.0 * a * cc
+            if disc < 0.0 { ok = false } else {
+                let sq = std.f64.sqrt(disc)
+                let t1 = (-b - sq) / (2.0 * a)
+                let t2 = (-b + sq) / (2.0 * a)
+                let rad1 = r0 + t1 * dr
+                let rad2 = r0 + t2 * dr
+                let valid1 = t1 >= 0.0 && t1 <= 1.0 && rad1 >= 0.0
+                let valid2 = t2 >= 0.0 && t2 <= 1.0 && rad2 >= 0.0
+                if valid1 && valid2 { t = std.f64.max(t1, t2) }
+                else if valid1 { t = t1 }
+                else if valid2 { t = t2 }
+                else {
+                    if sh.extend.len() > 0u64 && sh.extend[0] { t = 0.0 }
+                    else if sh.extend.len() > 1u64 && sh.extend[1] { t = 1.0 }
+                    else { ok = false }
+                }
+            }
+        }
+        if ok {
+            if t < 0.0 { t = 0.0 }
+            if t > 1.0 { t = 1.0 }
+        }
+    } else {
+        ok = false
+    }
+    if !ok {
+        if sh.background.len() > 0u64 {
+            let (r, g, b) = cs_to_rgb(sh.cs, sh.background.view_of())
+            return .Some(Color.new(r, g, b))
+        }
+        return .None
+    }
+    let vals = eval_function(sh.func, [t])?
+    let (r, g, b) = cs_to_rgb(sh.cs, vals.view_of())
+    .Some(Color.new(r, g, b))
+}

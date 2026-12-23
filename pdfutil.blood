@@ -1,0 +1,752 @@
+/// Object access, stream filters and small PDF helpers on top of the `pdf` package.
+namespace bloodpdf
+
+@derive(Eq, Show)
+pub enum Error {
+    Bad { msg: str },
+    Pdf { e: pdf.Error }
+}
+
+pub fn Error.text(move e: Error) -> str {
+    match e {
+        .Bad { msg } => msg,
+        .Pdf { e: pe } => pdf.format_pdf_error(pe)
+    }
+}
+
+pub fn resolve(data: [u8], mut doc: pdf.Doc, id: pdf.ObjId) -> pdf.ObjId fails { Error } {
+    pdf.resolve_obj(data, mut doc, id) catch { e => fail .Pdf { e: e } }
+}
+
+pub fn dget_raw(data: [u8], doc: pdf.Doc, dict_id: pdf.ObjId, key: str) -> Option<pdf.ObjId> {
+    let kb = std.bytes.of_str(key)
+    let r = pdf.dict_get(data, doc.arena, doc.objstm_pool.view_of(), dict_id, kb.view_of())
+    r
+}
+
+pub fn dget(data: [u8], mut doc: pdf.Doc, dict_id: pdf.ObjId, key: str) -> Option<pdf.ObjId> fails { Error } {
+    match dget_raw(data, doc, dict_id, key) {
+        .None => .None,
+        .Some(id) => .Some(resolve(data, mut doc, id)?)
+    }
+}
+
+pub fn dict_fields(data: [u8], doc: pdf.Doc, dict_id: pdf.ObjId) -> Vec<(str, pdf.ObjId)> {
+    let out: Vec<(str, pdf.ObjId)> = Vec.with_capacity(8)
+    let pool = doc.arena.pool.view_of()
+    let os = doc.objstm_pool.view_of()
+    match pdf.arena_get(doc.arena, dict_id) {
+        .Dict { start, len } => {
+            let ents = doc.arena.entries()
+            let s = start.to_u64()
+            let n = len.to_u64()
+            if s <= ents.len() && n <= ents.len() - s {
+                for i in 0..n {
+                    let e = ents[s + i]
+                    let key = pdf.span_to_str_lossy(data, pool, os, e.key)
+                    out.push((key, e.val))
+                }
+            }
+        },
+        .Stream { dict, .. } => return dict_fields(data, doc, dict)
+        , _ => {}
+    }
+    out
+}
+
+pub fn as_i64(data: [u8], mut doc: pdf.Doc, id: pdf.ObjId) -> Option<i64> fails { Error } {
+    let rid = resolve(data, mut doc, id)?
+    match pdf.arena_get(doc.arena, rid) {
+        .Int(v) => .Some(v),
+        _ => .None
+    }
+}
+
+pub fn as_f64(data: [u8], mut doc: pdf.Doc, id: pdf.ObjId) -> Option<f64> fails { Error } {
+    let rid = resolve(data, mut doc, id)?
+    match pdf.arena_get(doc.arena, rid) {
+        .Int(v) => .Some(v.to_f64()),
+        .Real(sp) => .Some(span_f64(data, doc, sp))
+        , _ => .None
+    }
+}
+
+pub fn span_f64(data: [u8], doc: pdf.Doc, s: pdf.ByteSpan) -> f64 {
+    let b = std.bytes.Bytes.with_capacity(s.len)
+    pdf.push_span(mut b, data, doc.arena.pool.view_of(), doc.objstm_pool.view_of(), s)
+    let txt = b.into_str() catch { std.Malformed { .. } => return 0.0 }
+    std.num.parse_f64(txt) catch { std.Malformed { .. } => return 0.0 }
+}
+
+pub fn as_name(data: [u8], mut doc: pdf.Doc, id: pdf.ObjId) -> Option<str> fails { Error } {
+    let rid = resolve(data, mut doc, id)?
+    match pdf.arena_get(doc.arena, rid) {
+        .Name(sp) => .Some(pdf.span_to_str_lossy(data, doc.arena.pool.view_of(), doc.objstm_pool.view_of(), sp)),
+        _ => .None
+    }
+}
+
+pub fn as_bool(data: [u8], mut doc: pdf.Doc, id: pdf.ObjId) -> Option<bool> fails { Error } {
+    let rid = resolve(data, mut doc, id)?
+    match pdf.arena_get(doc.arena, rid) {
+        .Bool(v) => .Some(v),
+        _ => .None
+    }
+}
+
+pub fn as_bytes(data: [u8], mut doc: pdf.Doc, id: pdf.ObjId) -> Option<Vec<u8>> fails { Error } {
+    let rid = resolve(data, mut doc, id)?
+    match pdf.arena_get(doc.arena, rid) {
+        .Str(sp) => {
+            let b = std.bytes.Bytes.with_capacity(sp.len)
+            pdf.push_span(mut b, data, doc.arena.pool.view_of(), doc.objstm_pool.view_of(), sp)
+            .Some(b.into_vec())
+        },
+        _ => .None
+    }
+}
+
+pub fn as_array(data: [u8], mut doc: pdf.Doc, id: pdf.ObjId) -> Option<Vec<pdf.ObjId>> fails { Error } {
+    let rid = resolve(data, mut doc, id)?
+    match pdf.arena_get(doc.arena, rid) {
+        .Array { start, len } => {
+            let out: Vec<pdf.ObjId> = Vec.with_capacity(len.to_u64())
+            let items = doc.arena.items()
+            let s = start.to_u64()
+            let n = len.to_u64()
+            if s <= items.len() && n <= items.len() - s {
+                for i in 0..n { out.push(items[s + i]) }
+            }
+            .Some(out)
+        },
+        _ => .None
+    }
+}
+
+pub fn as_stream(data: [u8], mut doc: pdf.Doc, id: pdf.ObjId) -> Option<(pdf.ObjId, pdf.SpanSrc, u64, u64)> fails { Error } {
+    let rid = resolve(data, mut doc, id)?
+    match pdf.arena_get(doc.arena, rid) {
+        .Stream { dict, data_src, data_start, data_len } => .Some((dict, data_src, data_start, data_len)),
+        _ => .None
+    }
+}
+
+fn raw_slice(data: [u8], doc: pdf.Doc, src: pdf.SpanSrc, start: u64, len: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(len)
+    match src {
+        .Main => {
+            if start <= data.len() && len <= data.len() - start {
+                out.push_bytes(data[start..(start + len)])
+            }
+        },
+        .Pool => {
+            let p = doc.arena.pool.view_of()
+            if start <= p.len() && len <= p.len() - start {
+                out.push_bytes(p[start..(start + len)])
+            }
+        },
+        .ObjStm => {
+            let p = doc.objstm_pool.view_of()
+            if start <= p.len() && len <= p.len() - start {
+                out.push_bytes(p[start..(start + len)])
+            }
+        }
+    }
+    out.into_vec()
+}
+
+fn raw_parms_field(data: [u8], mut doc: pdf.Doc, parms_opt: Option<pdf.ObjId>, key: str) -> u64 fails { Error } {
+    match parms_opt {
+        .None => 1u64,
+        .Some(pid) => match dget(data, mut doc, pid, key)? {
+            .None => 1u64,
+            .Some(v) => match as_f64(data, mut doc, v)? {
+                .Some(n) => if n < 0.0 { 0u64 } else { n.to_u64() },
+                .None => 1u64
+            }
+        }
+    }
+}
+
+fn filter_parm(data: [u8], mut doc: pdf.Doc, parms_opt: Option<pdf.ObjId>, idx: u64, count: u64) -> Option<pdf.ObjId> fails { Error } {
+    match parms_opt {
+        .None => .None,
+        .Some(pid) => {
+            let rid = resolve(data, mut doc, pid)?
+            match pdf.arena_get(doc.arena, rid) {
+                .Array { start, len } => {
+                    if idx < len.to_u64() {
+                        let item = doc.arena.items()[start.to_u64() + idx]
+                        let r = resolve(data, mut doc, item)?
+                        match pdf.arena_get(doc.arena, r) {
+                            .Null => .None,
+                            _ => .Some(r)
+                        }
+                    } else { .None }
+                },
+                .Dict { .. } => if count == 1u64 { .Some(rid) } else { .None },
+                .Null => .None,
+                _ => .None
+            }
+        }
+    }
+}
+
+fn decode_asciihex(raw: Vec<u8>, limit: u64) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(std.num.min<u64>(raw.len() / 2u64 + 1u64, limit))
+    let hi: i32 = -1
+    for b in raw {
+        if b == '>' { break }
+        if std.bytes.is_space(b) { continue }
+        let v: i32 = -1
+        if b >= '0' && b <= '9' { v = (b - '0').to_i32() }
+        else if b >= 'a' && b <= 'f' { v = (b - 'a').to_i32() + 10i32 }
+        else if b >= 'A' && b <= 'F' { v = (b - 'A').to_i32() + 10i32 }
+        if v < 0 { continue }
+        if hi < 0 { hi = v } else {
+            if out.len() >= limit { fail .Bad { msg: "filter limit" } }
+            out.push_byte(((hi * 16 + v) & 255).to_u8())
+            hi = -1
+        }
+    }
+    if hi >= 0 {
+        if out.len() >= limit { fail .Bad { msg: "filter limit" } }
+        out.push_byte(((hi * 16) & 255).to_u8())
+    }
+    out.into_vec()
+}
+
+fn decode_ascii85(raw: Vec<u8>, limit: u64) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(std.num.min<u64>(raw.len(), limit))
+    let acc: u64 = 0
+    let count: u64 = 0
+    for b in raw {
+        if b == '~' { break }
+        if std.bytes.is_space(b) { continue }
+        if b == 'z' && count == 0u64 {
+            for _ in 0..4u64 {
+                if out.len() >= limit { fail .Bad { msg: "filter limit" } }
+                out.push_byte(0u8)
+            }
+            continue
+        }
+        if b >= 33u8 && b <= 117u8 {
+            acc = acc * 85u64 + (b - 33u8).to_u64()
+            count += 1u64
+            if count == 5u64 {
+                for k in 0..4u64 {
+                    let sh = (24u64 - k * 8u64).to_u32()
+                    if out.len() >= limit { fail .Bad { msg: "filter limit" } }
+                    out.push_byte(((acc >> sh) & 255u64).to_u8())
+                }
+                acc = 0
+                count = 0
+            }
+        }
+    }
+    if count > 0u64 {
+        let pad = count
+        while pad < 5u64 {
+            acc = acc * 85u64 + 84u64
+            pad += 1u64
+        }
+        let nout = count - 1u64
+        for k in 0..nout {
+            let sh = (24u64 - k * 8u64).to_u32()
+            if out.len() >= limit { fail .Bad { msg: "filter limit" } }
+            out.push_byte(((acc >> sh) & 255u64).to_u8())
+        }
+    }
+    out.into_vec()
+}
+
+fn decode_runlength(raw: Vec<u8>, limit: u64) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(std.num.min<u64>(raw.len(), limit))
+    let i: u64 = 0
+    let n = raw.len()
+    while i < n {
+        let c = raw[i]
+        i += 1u64
+        if c == 128u8 { break }
+        if c < 128u8 {
+            let cnt = c.to_u64() + 1u64
+            for _ in 0..cnt {
+                if i >= n { break }
+                if out.len() >= limit { fail .Bad { msg: "filter limit" } }
+                out.push_byte(raw[i])
+                i += 1u64
+            }
+        } else {
+            if i >= n { break }
+            let cnt = 257u64 - c.to_u64()
+            let val = raw[i]
+            i += 1u64
+            for _ in 0..cnt {
+                if out.len() >= limit { fail .Bad { msg: "filter limit" } }
+                out.push_byte(val)
+            }
+        }
+    }
+    out.into_vec()
+}
+
+
+fn add_u8(a: u8, b: u8) -> u8 {
+    ((a.to_u32() + b.to_u32()) & 255u32).to_u8()
+}
+
+fn paeth(a: u8, b: u8, c: u8) -> u8 {
+    let ai = a.to_i32()
+    let bi = b.to_i32()
+    let ci = c.to_i32()
+    let p = ai + bi - ci
+    let pa = std.num.max<i32>(if p >= ai { p - ai } else { ai - p }, 0i32)
+    let pb = std.num.max<i32>(if p >= bi { p - bi } else { bi - p }, 0i32)
+    let pc = std.num.max<i32>(if p >= ci { p - ci } else { ci - p }, 0i32)
+    if pa <= pb && pa <= pc { return a }
+    if pb <= pc { return b }
+    c
+}
+
+fn apply_predictor(move raw: Vec<u8>, predictor: u64, colors: u64, bpc: u64, columns: u64, limit: u64) -> Vec<u8> fails { Error } {
+    if predictor == 1u64 { return raw }
+    let c = std.num.max<u64>(colors, 1u64)
+    let b = std.num.max<u64>(bpc, 1u64)
+    let cols = std.num.max<u64>(columns, 1u64)
+    let row_bytes = (cols * c * b + 7u64) / 8u64
+    if row_bytes == 0u64 || row_bytes > 16_777_216u64 { fail .Bad { msg: "invalid predictor geometry" } }
+    let bpp = std.num.max<u64>((c * b + 7u64) / 8u64, 1u64)
+    if predictor == 2u64 {
+        let out: Vec<u8> = Vec.with_capacity(raw.len())
+        let rows = raw.len() / row_bytes
+        for r in 0..rows {
+            let base = r * row_bytes
+            for i in 0..row_bytes {
+                let v = raw[base + i]
+                let left = if i >= bpp { out[base + i - bpp] } else { 0u8 }
+                out.push(add_u8(v, left))
+            }
+        }
+        if out.len() > limit { fail .Bad { msg: "predictor output limit" } }
+        return out
+    }
+    if predictor >= 10u64 && predictor <= 15u64 {
+        let stride = row_bytes + 1u64
+        if raw.len() % stride != 0u64 { fail .Bad { msg: "truncated PNG predictor" } }
+        let rows = raw.len() / stride
+        let total = rows * row_bytes
+        if total > limit { fail .Bad { msg: "predictor output limit" } }
+        let out: Vec<u8> = Vec.filled(total, 0u8)
+        for r in 0..rows {
+            let src = r * stride
+            let dst = r * row_bytes
+            let tag = raw[src]
+            for i in 0..row_bytes {
+                let x = raw[src + 1u64 + i]
+                let a = if i >= bpp { out[dst + i - bpp] } else { 0u8 }
+                let up = if r > 0u64 { out[dst - row_bytes + i] } else { 0u8 }
+                let cc = if r > 0u64 && i >= bpp { out[dst - row_bytes + i - bpp] } else { 0u8 }
+                let v = if tag == 0u8 { x }
+                    else if tag == 1u8 { add_u8(x, a) }
+                    else if tag == 2u8 { add_u8(x, up) }
+                    else if tag == 3u8 {
+                        let avg = ((a.to_u32() + up.to_u32()) >> 1u32).to_u8()
+                        add_u8(x, avg)
+                    } else if tag == 4u8 { add_u8(x, paeth(a, up, cc)) }
+                    else { fail .Bad { msg: "unknown PNG predictor tag" } }
+                out[dst + i] = v
+            }
+        }
+        return out
+    }
+    raw
+}
+
+fn lzw_reset(mut d: Vec<Vec<u8>>) {
+    d.clear()
+    for i in 0..256u64 {
+        let e: Vec<u8> = Vec.with_capacity(1)
+        e.push(i.to_u8())
+        d.push(e)
+    }
+    let dummy1: Vec<u8> = []
+    let dummy2: Vec<u8> = []
+    d.push(dummy1)
+    d.push(dummy2)
+}
+
+fn decode_lzw(raw: Vec<u8>, limit: u64, early: u64) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(std.num.min<u64>(raw.len() * 2u64 + 64u64, limit))
+    let dic: Vec<Vec<u8>> = Vec.with_capacity(4096)
+    lzw_reset(mut dic)
+    let bits: u64 = 9u64
+    let prev: Vec<u8> = []
+    let has_prev = false
+    let bitpos: u64 = 0u64
+    let total_bits = raw.len() * 8u64
+    while true {
+        if bitpos + bits > total_bits { break }
+        let code: u64 = 0u64
+        for _ in 0..bits {
+            let byte_i = bitpos / 8u64
+            let shift = 7u64 - (bitpos % 8u64)
+            let bit = (raw[byte_i].to_u64() >> shift) & 1u64
+            code = (code << 1u32) | bit
+            bitpos += 1u64
+        }
+        if code == 256u64 {
+            lzw_reset(mut dic)
+            bits = 9u64
+            has_prev = false
+            prev = []
+            continue
+        }
+        if code == 257u64 { break }
+        let entry: Vec<u8> = if code < dic.len() {
+            dic[code].clone()
+        } else if code == dic.len() && has_prev {
+            let e = prev.clone()
+            e.push(prev[0])
+            e
+        } else {
+            fail .Bad { msg: "corrupt LZW stream" }
+        }
+        if out.len() + entry.len() > limit { fail .Bad { msg: "filter limit" } }
+        out.push_bytes(entry)
+        if has_prev {
+            let ne = prev.clone()
+            let first = entry[0]
+            ne.push(first)
+            dic.push(ne)
+            if dic.len() + early >= (1u64 << bits.to_u32()) && bits < 12u64 {
+                bits += 1u64
+            }
+        }
+        prev = entry
+        has_prev = true
+    }
+    out.into_vec()
+}
+
+fn parm_or(data: [u8], mut doc: pdf.Doc, parms_opt: Option<pdf.ObjId>, key: str, def: u64) -> u64 fails { Error } {
+    match parms_opt {
+        .None => def,
+        .Some(pid) => match dget(data, mut doc, pid, key)? {
+            .None => def,
+            .Some(v) => match as_f64(data, mut doc, v)? {
+                .Some(n) => if n < 0.0 { def } else { n.to_u64() },
+                .None => def
+            }
+        }
+    }
+}
+
+fn parm_i64(data: [u8], mut doc: pdf.Doc, parms_opt: Option<pdf.ObjId>, key: str, def: i64) -> i64 fails { Error } {
+    match parms_opt {
+        .None => def,
+        .Some(pid) => match dget(data, mut doc, pid, key)? {
+            .None => def,
+            .Some(v) => match as_f64(data, mut doc, v)? {
+                .Some(n) => n.to_i64(),
+                .None => def
+            }
+        }
+    }
+}
+
+fn parm_bool(data: [u8], mut doc: pdf.Doc, parms_opt: Option<pdf.ObjId>, key: str, def: bool) -> bool fails { Error } {
+    match parms_opt {
+        .None => def,
+        .Some(pid) => match dget(data, mut doc, pid, key)? {
+            .None => def,
+            .Some(v) => as_bool(data, mut doc, v)? ?? def
+        }
+    }
+}
+
+fn apply_filter(data: [u8], mut doc: pdf.Doc, name: str, parms_opt: Option<pdf.ObjId>, move cur: Vec<u8>, limit: u64) -> Vec<u8> fails { Error } {
+    if name == "FlateDecode" || name == "Fl" {
+        let opts = std.compress.deflate.Options { max_out: limit, max_blocks: 1_000_000u64, size_hint: 0u64 }
+        let inf = std.compress.deflate.inflate_zlib(cur.view_of(), opts) catch { e => fail .Bad { msg: "FlateDecode failed: $e" } }
+        let pred = parm_or(data, mut doc, parms_opt, "Predictor", 1u64)?
+        if pred == 1u64 { return inf }
+        let colors = parm_or(data, mut doc, parms_opt, "Colors", 1u64)?
+        let bpc = parm_or(data, mut doc, parms_opt, "BitsPerComponent", 8u64)?
+        let cols = parm_or(data, mut doc, parms_opt, "Columns", 1u64)?
+        return apply_predictor(move inf, pred, colors, bpc, cols, limit)?
+    }
+    if name == "ASCIIHexDecode" || name == "AHx" {
+        return decode_asciihex(cur, limit)?
+    }
+    if name == "ASCII85Decode" || name == "A85" {
+        return decode_ascii85(cur, limit)?
+    }
+    if name == "RunLengthDecode" || name == "RL" {
+        return decode_runlength(cur, limit)?
+    }
+    if name == "LZWDecode" || name == "LZW" {
+        let early = parm_or(data, mut doc, parms_opt, "EarlyChange", 1u64)?
+        let dec = decode_lzw(cur, limit, early)?
+        let pred = parm_or(data, mut doc, parms_opt, "Predictor", 1u64)?
+        if pred == 1u64 { return dec }
+        let colors = parm_or(data, mut doc, parms_opt, "Colors", 1u64)?
+        let bpc = parm_or(data, mut doc, parms_opt, "BitsPerComponent", 8u64)?
+        let cols = parm_or(data, mut doc, parms_opt, "Columns", 1u64)?
+        return apply_predictor(move dec, pred, colors, bpc, cols, limit)?
+    }
+    if name == "CCITTFaxDecode" || name == "CCF" {
+        let k = parm_i64(data, mut doc, parms_opt, "K", 0i64)?
+        let columns = parm_or(data, mut doc, parms_opt, "Columns", 1728u64)?
+        let rows = parm_or(data, mut doc, parms_opt, "Rows", 0u64)?
+        let black_is_1 = parm_bool(data, mut doc, parms_opt, "BlackIs1", false)?
+        let eol = parm_bool(data, mut doc, parms_opt, "EndOfLine", false)?
+        let align = parm_bool(data, mut doc, parms_opt, "EncodedByteAlign", false)?
+        let dec = ccitt_decode(move cur, k, columns, rows, black_is_1, eol, align)?
+        if dec.len() > limit { fail .Bad { msg: "filter limit" } }
+        return dec
+    }
+    if name == "DCTDecode" || name == "DCT" || name == "JPXDecode" {
+        return cur
+    }
+    fail .Bad { msg: "unsupported stream filter /$name" }
+}
+
+/// Decode a stream object through its filter chain.
+pub fn decode_stream(data: [u8], mut doc: pdf.Doc, stream_id: pdf.ObjId, limit: u64) -> Vec<u8> fails { Error } {
+    let rid = resolve(data, mut doc, stream_id)?
+    let .Stream { dict, data_src, data_start, data_len } = pdf.arena_get(doc.arena, rid) else {
+        fail .Bad { msg: "expected stream object" }
+    }
+    let cur = raw_slice(data, doc, data_src, data_start, data_len)
+    let filter_id = dget(data, mut doc, dict, "Filter")?
+    let .Some(fid) = filter_id else {
+        if cur.len() > limit { fail .Bad { msg: "stream size limit" } }
+        return cur
+    }
+    let rfil = resolve(data, mut doc, fid)?
+    let names: Vec<str> = Vec.with_capacity(2)
+    match pdf.arena_get(doc.arena, rfil) {
+        .Name(sp) => {
+            names.push(pdf.span_to_str_lossy(data, doc.arena.pool.view_of(), doc.objstm_pool.view_of(), sp))
+        },
+        .Array { start, len } => {
+            let ids: Vec<pdf.ObjId> = Vec.with_capacity(len.to_u64())
+            let s0 = start.to_u64()
+            for i in 0..len.to_u64() {
+                ids.push(doc.arena.items()[s0 + i])
+            }
+            for id in ids {
+                let it = resolve(data, mut doc, id)?
+                match pdf.arena_get(doc.arena, it) {
+                    .Name(sp) => names.push(pdf.span_to_str_lossy(data, doc.arena.pool.view_of(), doc.objstm_pool.view_of(), sp)),
+                    _ => fail .Bad { msg: "non-name filter" }
+                }
+            }
+        },
+        .Null => return cur,
+        _ => fail .Bad { msg: "invalid /Filter" }
+    }
+    let nf = names.len()
+    if nf == 0u64 { return cur }
+    let parms_opt: Option<pdf.ObjId> = match dget(data, mut doc, dict, "DecodeParms")? {
+        .None => .None,
+        .Some(pid) => .Some(resolve(data, mut doc, pid)?)
+    }
+    let buf = cur
+    for i in 0..nf {
+        let p = filter_parm(data, mut doc, parms_opt, i, nf)?
+        buf = apply_filter(data, mut doc, names[i], p, move buf, limit)?
+    }
+    buf
+}
+
+/// Concatenate and decode a page's /Contents (single stream or array of streams).
+pub fn collect_contents(data: [u8], mut doc: pdf.Doc, contents_id: pdf.ObjId, limit: u64) -> Vec<u8> fails { Error } {
+    let rid = resolve(data, mut doc, contents_id)?
+    match pdf.arena_get(doc.arena, rid) {
+        .Stream { .. } => decode_stream(data, mut doc, rid, limit)?,
+        .Array { .. } => {
+            let .Some(items) = as_array(data, mut doc, rid)? else { return [] }
+            let out = std.bytes.Bytes.with_capacity(4096)
+            for it in items {
+                let chunk = decode_stream(data, mut doc, it, limit)?
+                out.push_bytes(chunk)
+                out.push_byte('\n')
+                if out.len() > limit { fail .Bad { msg: "content stream too large" } }
+            }
+            out.into_vec()
+        },
+        .Null => [],
+        _ => fail .Bad { msg: "invalid /Contents" }
+    }
+}
+
+fn inflate_into_expected(raw: [u8], expected: u64, limit: u64) -> Vec<u8> fails { Error } {
+    let cap_alloc = expected + 4096u64
+    let out: Vec<u8> = Vec.with_capacity(cap_alloc)
+    let opts = std.compress.deflate.Options { max_out: limit, max_blocks: 10_000_000u64, size_hint: expected }
+    let _ = std.compress.deflate.inflate_zlib_into(raw, opts, mut out) catch { e => fail .Bad { msg: "FlateDecode failed: $e" } }
+    out
+}
+
+fn predictor_inplace(move buf: Vec<u8>, pred: u64, colors: u64, bpc: u64, columns: u64) -> Vec<u8> fails { Error } {
+    if pred == 1u64 { return buf }
+    let c = std.num.max<u64>(colors, 1u64)
+    let b = std.num.max<u64>(bpc, 1u64)
+    let cols = std.num.max<u64>(columns, 1u64)
+    let row_bytes = (cols * c * b + 7u64) / 8u64
+    if row_bytes == 0u64 || row_bytes > 16_777_216u64 { fail .Bad { msg: "invalid predictor geometry" } }
+    let bpp = std.num.max<u64>((c * b + 7u64) / 8u64, 1u64)
+    if pred == 2u64 {
+        let rows = buf.len() / row_bytes
+        let d: [u8] = buf.slice_mut(0u64, buf.len())
+        for r in 0..rows {
+            let base = r * row_bytes
+            for i in bpp..row_bytes {
+                let v = d[base + i].to_u32() + d[base + i - bpp].to_u32()
+                d[base + i] = (v & 255u32).to_u8()
+            }
+        }
+        return buf
+    }
+    if pred >= 10u64 && pred <= 15u64 {
+        let stride = row_bytes + 1u64
+        if buf.len() % stride != 0u64 { fail .Bad { msg: "truncated PNG predictor" } }
+        let rows = buf.len() / stride
+        let d: [u8] = buf.slice_mut(0u64, buf.len())
+        for r in 0..rows {
+            let src = r * stride
+            let dst = r * row_bytes
+            let tag = d[src]
+            if tag == 0u8 {
+                if dst != src + 1u64 {
+                    for i in 0..row_bytes { d[dst + i] = d[src + 1u64 + i] }
+                }
+            } else if tag == 1u8 {
+                for i in 0..row_bytes {
+                    let x = d[src + 1u64 + i]
+                    let a = if i >= bpp { d[dst + i - bpp] } else { 0u8 }
+                    d[dst + i] = ((x.to_u32() + a.to_u32()) & 255u32).to_u8()
+                }
+            } else if tag == 2u8 {
+                if r == 0u64 {
+                    for i in 0..row_bytes { d[dst + i] = d[src + 1u64 + i] }
+                } else {
+                    for i in 0..row_bytes {
+                        let x = d[src + 1u64 + i].to_u32()
+                        let up = d[dst - row_bytes + i].to_u32()
+                        d[dst + i] = ((x + up) & 255u32).to_u8()
+                    }
+                }
+            } else if tag == 3u8 {
+                for i in 0..row_bytes {
+                    let x = d[src + 1u64 + i].to_u32()
+                    let a = if i >= bpp { d[dst + i - bpp].to_u32() } else { 0u32 }
+                    let up = if r > 0u64 { d[dst - row_bytes + i].to_u32() } else { 0u32 }
+                    d[dst + i] = ((x + ((a + up) >> 1u32)) & 255u32).to_u8()
+                }
+            } else if tag == 4u8 {
+                for i in 0..row_bytes {
+                    let x = d[src + 1u64 + i].to_u32()
+                    let a = if i >= bpp { d[dst + i - bpp].to_u32() } else { 0u32 }
+                    let up = if r > 0u64 { d[dst - row_bytes + i].to_u32() } else { 0u32 }
+                    let cc = if r > 0u64 && i >= bpp { d[dst - row_bytes + i - bpp].to_u32() } else { 0u32 }
+                    let ai = a.to_i64(); let bi = up.to_i64(); let ci = cc.to_i64()
+                    let p = ai + bi - ci
+                    let pa = if p >= ai { p - ai } else { ai - p }
+                    let pb = if p >= bi { p - bi } else { bi - p }
+                    let pc = if p >= ci { p - ci } else { ci - p }
+                    let pr: u32 = if pa <= pb && pa <= pc { a } else if pb <= pc { up } else { cc }
+                    d[dst + i] = ((x + pr) & 255u32).to_u8()
+                }
+            } else { fail .Bad { msg: "unknown PNG predictor tag" } }
+        }
+        let new_len = rows * row_bytes
+        let out: Vec<u8> = buf
+        out.truncate(new_len)
+        return out
+    }
+    buf
+}
+
+/// Fast path for huge Flate-encoded images: inflate straight into one exact-sized buffer
+/// and undo the PNG/TIFF predictor in place, avoiding multi-gigabyte copies.
+pub fn decode_image_large(data: [u8], mut doc: pdf.Doc, stream_id: pdf.ObjId, w: u64, h: u64, ncomp: u64, bpc: u64) -> Option<Vec<u8>> fails { Error } {
+    let rid = resolve(data, mut doc, stream_id)?
+    let .Stream { dict, data_src, data_start, data_len } = pdf.arena_get(doc.arena, rid) else { return .None }
+    // only single FlateDecode (or no filter) supported in this path
+    let filter_id = dget(data, mut doc, dict, "Filter")?
+    let is_flate = true
+    match filter_id {
+        .None => { is_flate = false }
+        .Some(fid) => {
+            let rfil = resolve(data, mut doc, fid)?
+            match pdf.arena_get(doc.arena, rfil) {
+                .Name(sp) => {
+                    let nm = pdf.span_to_str_lossy(data, doc.arena.pool.view_of(), doc.objstm_pool.view_of(), sp)
+                    if nm != "FlateDecode" && nm != "Fl" { return .None }
+                },
+                .Array { start, len } => {
+                    if len != 1u32 { return .None }
+                    let it = doc.arena.items()[start.to_u64()]
+                    let itr = resolve(data, mut doc, it)?
+                    match pdf.arena_get(doc.arena, itr) {
+                        .Name(sp) => {
+                            let nm = pdf.span_to_str_lossy(data, doc.arena.pool.view_of(), doc.objstm_pool.view_of(), sp)
+                            if nm != "FlateDecode" && nm != "Fl" { return .None }
+                        },
+                        _ => return .None
+                    }
+                },
+                _ => return .None
+            }
+        }
+    }
+    let parms_opt: Option<pdf.ObjId> = match dget(data, mut doc, dict, "DecodeParms")? {
+        .None => .None,
+        .Some(pid) => {
+            let rp = resolve(data, mut doc, pid)?
+            match pdf.arena_get(doc.arena, rp) {
+                .Array { start, len } => {
+                    if len != 1u32 { return .None }
+                    let it = doc.arena.items()[start.to_u64()]
+                    .Some(resolve(data, mut doc, it)?)
+                },
+                _ => .Some(rp)
+            }
+        }
+    }
+    let pred = parm_or(data, mut doc, parms_opt, "Predictor", 1u64)?
+    let colors = parm_or(data, mut doc, parms_opt, "Colors", ncomp)?
+    let bpc_p = parm_or(data, mut doc, parms_opt, "BitsPerComponent", bpc)?
+    let cols = parm_or(data, mut doc, parms_opt, "Columns", w)?
+    let row_bytes = (std.num.max<u64>(cols,1u64) * std.num.max<u64>(colors,1u64) * std.num.max<u64>(bpc_p,1u64) + 7u64) / 8u64
+    if row_bytes == 0u64 || h > 1_000_000u64 || row_bytes > 16_777_216u64 { return .None }
+    let expected = h * row_bytes + if pred >= 10u64 && pred <= 15u64 { h } else { 0u64 }
+    if expected > 7_500_000_000u64 { return .None }
+    let inflated: Vec<u8> = if is_flate {
+        match data_src {
+            .Main => {
+                if data_start > data.len() || data_len > data.len() - data_start { return .None }
+                inflate_into_expected(data[data_start..(data_start + data_len)], expected, expected + 1024u64)?
+            },
+            .Pool => {
+                let p = doc.arena.pool.view_of()
+                if data_start > p.len() || data_len > p.len() - data_start { return .None }
+                inflate_into_expected(p[data_start..(data_start + data_len)], expected, expected + 1024u64)?
+            },
+            .ObjStm => {
+                let p = doc.objstm_pool.view_of()
+                if data_start > p.len() || data_len > p.len() - data_start { return .None }
+                inflate_into_expected(p[data_start..(data_start + data_len)], expected, expected + 1024u64)?
+            }
+        }
+    } else {
+        let raw_len = if data_start > data.len() || data_len > data.len() - data_start { return .None } else { data_len }
+        let out: Vec<u8> = Vec.with_capacity(raw_len)
+        out.push_bytes(data[data_start..(data_start + data_len)])
+        out
+    }
+    let out2 = predictor_inplace(move inflated, pred, colors, bpc_p, cols)?
+    .Some(out2)
+}

@@ -1,0 +1,1232 @@
+/// Fast, verified evaluators for common PostScript (type 4) shading functions.
+/// Every fast path probes and verifies the actual function; anything else falls back
+/// to the general interpreter in func.blood.
+namespace bloodpdf
+
+fn f64_safe_i64(x: f64) -> Option<i64> {
+    if x != x { return .None }
+    if x >= -1.0e15 && x <= 1.0e15 { return .Some(x.to_i64()) }
+    .None
+}
+
+fn ps_exec_ops(ops: [PsOp], mut st: [f64; 64], sp0: u64) -> Option<u64> {
+    let sp = sp0
+    for i in 0..ops.len() {
+        let op = ops[i]
+        let code = op.op
+        if code == 0u8 {
+            if sp >= 64u64 { return .None }
+            st[sp] = op.num
+            sp += 1u64
+        } else if code >= 1u8 && code <= 6u8 {
+            if sp < 2u64 { return .None }
+            let b = st[sp - 1u64]
+            let a = st[sp - 2u64]
+            sp -= 1u64
+            if code == 1u8 { st[sp - 1u64] = a + b }
+            else if code == 2u8 { st[sp - 1u64] = a - b }
+            else if code == 3u8 { st[sp - 1u64] = a * b }
+            else if code == 4u8 { st[sp - 1u64] = if b == 0.0 { 0.0 } else { a / b } }
+            else if code == 5u8 {
+                if b == 0.0 { st[sp - 1u64] = 0.0 }
+                else {
+                    match f64_safe_i64(std.f64.trunc(a / b)) {
+                        .Some(v) => st[sp - 1u64] = v.to_f64(),
+                        .None => return .None
+                    }
+                }
+            } else {
+                if b == 0.0 { st[sp - 1u64] = 0.0 }
+                else { st[sp - 1u64] = a - std.f64.floor(a / b) * b }
+            }
+        } else if code == 7u8 || code == 8u8 || code == 9u8 || (code >= 33u8 && code <= 38u8) || code == 41u8 || code == 42u8 {
+            if sp < 1u64 { return .None }
+            let a = st[sp - 1u64]
+            if code == 7u8 { st[sp - 1u64] = -a }
+            else if code == 8u8 { st[sp - 1u64] = std.f64.abs(a) }
+            else if code == 9u8 { st[sp - 1u64] = if a < 0.0 { 0.0 } else { std.f64.sqrt(a) } }
+            else if code == 33u8 { st[sp - 1u64] = std.f64.floor(a) }
+            else if code == 34u8 { st[sp - 1u64] = std.f64.ceil(a) }
+            else if code == 35u8 { st[sp - 1u64] = std.f64.round(a) }
+            else if code == 36u8 { st[sp - 1u64] = std.f64.trunc(a) }
+            else if code == 37u8 { st[sp - 1u64] = std.f64.sin(a * std.f64.PI / 180.0) }
+            else if code == 38u8 { st[sp - 1u64] = std.f64.cos(a * std.f64.PI / 180.0) }
+            else if code == 41u8 { st[sp - 1u64] = std.f64.ln(a) }
+            else { st[sp - 1u64] = std.f64.log10(a) }
+        } else if code == 10u8 {
+            if sp >= 64u64 { return .None }
+            st[sp] = st[sp - 1u64]
+            sp += 1u64
+        } else if code == 11u8 {
+            if sp < 2u64 { return .None }
+            let t = st[sp - 1u64]
+            st[sp - 1u64] = st[sp - 2u64]
+            st[sp - 2u64] = t
+        } else if code == 12u8 {
+            if sp < 1u64 { return .None }
+            sp -= 1u64
+        } else if code == 13u8 {
+            if sp < 1u64 { return .None }
+            match f64_safe_i64(st[sp - 1u64]) {
+                .Some(ix) => {
+                    sp -= 1u64
+                    if ix >= 0i64 && ix.to_u64() < sp && sp < 64u64 {
+                        st[sp] = st[sp - 1u64 - ix.to_u64()]
+                        sp += 1u64
+                    } else { return .None }
+                },
+                .None => return .None
+            }
+        } else if code == 14u8 {
+            if sp < 2u64 { return .None }
+            match f64_safe_i64(st[sp - 1u64]) {
+                .Some(j) => match f64_safe_i64(st[sp - 2u64]) {
+                    .Some(nn) => {
+                        sp -= 2u64
+                        if nn > 0i64 && nn.to_u64() <= sp {
+                            let cnt = nn.to_u64()
+                            let base = sp - cnt
+                            let shift = j % nn
+                            let tmp: [f64; 64] = [0.0; 64]
+                            for k in 0..cnt {
+                                let src = base + ((k.to_i64() - shift + nn) % nn).to_u64()
+                                tmp[k] = st[src]
+                            }
+                            for k in 0..cnt { st[base + k] = tmp[k] }
+                        } else { return .None }
+                    },
+                    .None => return .None
+                },
+                .None => return .None
+            }
+        } else if code == 17u8 || code == 18u8 || code == 19u8 || code == 20u8 || code == 21u8 || code == 22u8 {
+            if sp < 2u64 { return .None }
+            let b = st[sp - 1u64]
+            let a = st[sp - 2u64]
+            sp -= 1u64
+            let rr = if code == 17u8 { a == b }
+            else if code == 18u8 { a != b }
+            else if code == 19u8 { a > b }
+            else if code == 20u8 { a >= b }
+            else if code == 21u8 { a < b }
+            else { a <= b }
+            st[sp - 1u64] = if rr { 1.0 } else { 0.0 }
+        } else if code == 23u8 || code == 24u8 || code == 26u8 || code == 27u8 {
+            if sp < 2u64 { return .None }
+            match f64_safe_i64(st[sp - 1u64]) {
+                .Some(b) => match f64_safe_i64(st[sp - 2u64]) {
+                    .Some(a) => {
+                        sp -= 1u64
+                        if code == 23u8 { st[sp - 1u64] = (a & b).to_f64() }
+                        else if code == 24u8 { st[sp - 1u64] = (a | b).to_f64() }
+                        else if code == 26u8 { st[sp - 1u64] = (a ^ b).to_f64() }
+                        else {
+                            if b >= 0i64 && b < 63i64 { st[sp - 1u64] = (a << b).to_f64() }
+                            else if b < 0i64 && -b < 63i64 { st[sp - 1u64] = (a >> (-b)).to_f64() }
+                            else { return .None }
+                        }
+                    },
+                    .None => return .None
+                },
+                .None => return .None
+            }
+        } else if code == 25u8 {
+            if sp < 1u64 { return .None }
+            match f64_safe_i64(st[sp - 1u64]) {
+                .Some(a) => st[sp - 1u64] = if a == 0i64 { 1.0 } else { 0.0 },
+                .None => return .None
+            }
+        } else if code == 28u8 || code == 29u8 {
+            if sp >= 64u64 { return .None }
+            st[sp] = if code == 28u8 { 1.0 } else { 0.0 }
+            sp += 1u64
+        } else if code == 30u8 {
+            if sp < 1u64 { return .None }
+            match f64_safe_i64(st[sp - 1u64]) {
+                .Some(n) => {
+                    sp -= 1u64
+                    if n > 0i64 && n.to_u64() <= sp {
+                        let cnt = n.to_u64()
+                        let base = sp - cnt
+                        if sp + cnt > 64u64 { return .None }
+                        for k in 0..cnt { st[sp + k] = st[base + k] }
+                        sp += cnt
+                    } else { return .None }
+                },
+                .None => return .None
+            }
+        } else if code == 31u8 || code == 32u8 {
+            if sp < 1u64 { return .None }
+            if code == 31u8 {
+                match f64_safe_i64(std.f64.trunc(st[sp - 1u64])) {
+                    .Some(v) => st[sp - 1u64] = v.to_f64(),
+                    .None => return .None
+                }
+            }
+        } else if code == 40u8 {
+            if sp < 2u64 { return .None }
+            let b = st[sp - 1u64]
+            let a = st[sp - 2u64]
+            sp -= 1u64
+            st[sp - 1u64] = std.f64.pow(a, b)
+        } else if code == 39u8 || code == 43u8 {
+            if sp < 2u64 { return .None }
+            let b = st[sp - 1u64]
+            let a = st[sp - 2u64]
+            sp -= 1u64
+            st[sp - 1u64] = std.f64.atan2(a, b) * 180.0 / std.f64.PI
+        } else {
+            // control flow / procedure markers are not handled by the lean executor
+            return .None
+        }
+    }
+    .Some(sp)
+}
+
+fn ps_exec_stack5(ops: [PsOp], base: [f64; 5], mut st: [f64; 64]) -> Option<u64> {
+    for i in 0..5u64 { st[i] = base[i] }
+    ps_exec_ops(ops, mut st, 5u64)
+}
+
+fn near(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps * (1.0 + std.f64.abs(a) + std.f64.abs(b))
+}
+
+pub struct FastMap {
+    pub map_kind: u8,
+    pub map_k: f64,
+    pub iters: u64,
+    pub trap: bool,
+    pub trap_from: u64,
+    pub trap_k: f64,
+    pub trap_u: f64,
+    pub palette_ops: Vec<PsOp>
+}
+
+fn classify_map_block(cond: [PsOp], body: [PsOp]) -> Option<(u8, f64)> {
+    if cond.len() == 0u64 || body.len() == 0u64 { return .None }
+    let probes: [[f64; 5]; 8] = [
+        [0.0, 0.0, 0.0, 0.7, -0.4],
+        [0.0, 0.0, 3.0, -0.9, 0.8],
+        [0.0, 0.0, 1.0, 1.1, 0.2],
+        [0.0, 0.0, 7.0, -1.3, -0.6],
+        [0.0, 0.0, 2.0, 0.0, 0.0],
+        [0.3, -0.2, 5.0, 0.7, -0.4],
+        [-1.2, 0.4, 9.0, -0.9, 0.8],
+        [0.5, 0.7, 4.0, 2.5, 1.0]
+    ]
+    let st: [f64; 64] = [0.0; 64]
+    for p in 0..8u64 {
+        let base = probes[p]
+        let .Some(spc) = ps_exec_stack5(cond, base, mut st) else { return .None }
+        if spc != 6u64 { return .None }
+        for k in 0..5u64 {
+            if !near(st[k], base[k], 1e-12) { return .None }
+        }
+        let want: bool = base[3] * base[3] + base[4] * base[4] < 4.0
+        if (st[5] != 0.0) != want { return .None }
+        let .Some(spb) = ps_exec_stack5(body, base, mut st) else { return .None }
+        if spb != 5u64 { return .None }
+        if !near(st[0], base[0], 1e-12) || !near(st[1], base[1], 1e-12) { return .None }
+        if !near(st[2], base[2] + 1.0, 1e-12) { return .None }
+    }
+    // classify the map with the probed outputs
+    let outs: [[f64; 2]; 8] = [
+        [0.0, 0.0], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0],
+        [0.0, 0.0], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0]
+    ]
+    for p in 0..8u64 {
+        let base = probes[p]
+        let .Some(spb) = ps_exec_stack5(body, base, mut st) else { return .None }
+        if spb != 5u64 { return .None }
+        outs[p] = [st[3] - base[0], st[4] - base[1]]
+    }
+    // standard: q=x^2-y^2, p=2xy
+    {
+        let ok = true
+        for p in 0..8u64 {
+            let x = probes[p][3]
+            let y = probes[p][4]
+            if !near(outs[p][0], x * x - y * y, 1e-9) || !near(outs[p][1], 2.0 * x * y, 1e-9) { ok = false }
+        }
+        if ok { return .Some((0u8, 2.0)) }
+    }
+    // barco: q=x^2-y^2, p=|k*x*y|
+    {
+        let x = probes[0][3]
+        let y = probes[0][4]
+        let k = std.f64.abs(outs[0][1]) / std.f64.abs(x * y)
+        let ok = k > 0.0 && k < 100.0
+        for p in 0..8u64 {
+            let xx = probes[p][3]
+            let yy = probes[p][4]
+            if !near(outs[p][0], xx * xx - yy * yy, 1e-9) || !near(outs[p][1], std.f64.abs(k * xx * yy), 1e-9) { ok = false }
+        }
+        if ok { return .Some((1u8, k)) }
+    }
+    // celta: q=|x^2-y^2|, p=k*x*y
+    {
+        let x = probes[0][3]
+        let y = probes[0][4]
+        let k = outs[0][1] / (x * y)
+        let ok = k > 0.0 && k < 100.0
+        for p in 0..8u64 {
+            let xx = probes[p][3]
+            let yy = probes[p][4]
+            if !near(outs[p][0], std.f64.abs(xx * xx - yy * yy), 1e-9) || !near(outs[p][1], k * xx * yy, 1e-9) { ok = false }
+        }
+        if ok { return .Some((2u8, k)) }
+    }
+    // perpendicular: q=x^2-y^2, p=k*x*|y|
+    {
+        let x = probes[0][3]
+        let y = probes[0][4]
+        let k = outs[0][1] / (x * std.f64.abs(y))
+        let ok = k > 0.0 && k < 100.0
+        for p in 0..8u64 {
+            let xx = probes[p][3]
+            let yy = probes[p][4]
+            if !near(outs[p][0], xx * xx - yy * yy, 1e-9) || !near(outs[p][1], k * xx * std.f64.abs(yy), 1e-9) { ok = false }
+        }
+        if ok { return .Some((3u8, k)) }
+    }
+    .None
+}
+
+fn classify_trap_block(cond: [PsOp], body: [PsOp]) -> Option<(f64, f64)> {
+    if cond.len() == 0u64 || body.len() == 0u64 { return .None }
+    let probes: [[f64; 5]; 6] = [
+        [0.3, -0.2, 5.0, 0.7, -0.4],
+        [-1.2, 0.4, 9.0, -0.9, 0.8],
+        [0.5, 0.7, 4.0, 1.4, 0.2],
+        [0.0, 0.0, 0.0, -1.7, 1.1],
+        [0.1, 0.2, 2.0, 0.03, -0.05],
+        [-0.3, 0.6, 8.0, 2.2, -1.6]
+    ]
+    let st: [f64; 64] = [0.0; 64]
+    let flags: [bool; 6] = [false; 6]
+    for p in 0..6u64 {
+        let base = probes[p]
+        let .Some(spc) = ps_exec_stack5(cond, base, mut st) else { return .None }
+        if spc != 6u64 { return .None }
+        for k in 0..5u64 {
+            if !near(st[k], base[k], 1e-12) { return .None }
+        }
+        flags[p] = st[5] != 0.0
+        let .Some(spb) = ps_exec_stack5(body, base, mut st) else { return .None }
+        if spb != 5u64 { return .None }
+        if !near(st[0], base[0], 1e-12) || !near(st[1], base[1], 1e-12) || !near(st[2], base[2], 1e-12) { return .None }
+        if !near(st[3], 100.0, 1e-12) || !near(st[4], base[4], 1e-12) { return .None }
+    }
+    let ks: Vec<f64> = Vec.with_capacity(4)
+    let us: Vec<f64> = Vec.with_capacity(4)
+    for i in 0..cond.len() {
+        if cond[i].op == 0u8 {
+            let v = cond[i].num
+            if std.f64.abs(v) > 100.0 {
+                let mut_dup = false
+                for q in 0..ks.len() { if ks[q] == v { mut_dup = true } }
+                if !mut_dup { ks.push(v) }
+            } else if v > 0.0 && v < 1.0 {
+                let mut_dup = false
+                for q in 0..us.len() { if us[q] == v { mut_dup = true } }
+                if !mut_dup { us.push(v) }
+            }
+        }
+    }
+    if ks.len() == 0u64 || us.len() == 0u64 { return .None }
+    for ki in 0..ks.len() {
+        let kf = ks[ki]
+        for ui in 0..us.len() {
+            let uf = us[ui]
+            // check the original probes agree
+            let ok = true
+            for p in 0..6u64 {
+                let s = std.f64.sin(probes[p][3] * kf * std.f64.PI / 180.0) * std.f64.sin(probes[p][4] * kf * std.f64.PI / 180.0)
+                if (s > uf) != flags[p] { ok = false }
+            }
+            if !ok { continue }
+            // require at least one true and one false observation on a wider lattice
+            let seen_t = false
+            let seen_f = false
+            for a in 0..8u64 {
+                let zx = (a.to_f64() + 0.37) * 0.193
+                for b in 0..8u64 {
+                    let zy = (b.to_f64() + 0.61) * 0.211
+                    let s = std.f64.sin(zx * kf * std.f64.PI / 180.0) * std.f64.sin(zy * kf * std.f64.PI / 180.0)
+                    if s > uf { seen_t = true } else { seen_f = true }
+                }
+            }
+            if seen_t && seen_f { return .Some((kf, uf)) }
+        }
+    }
+    .None
+}
+
+pub fn try_fast_map(f: PdfFunc) -> Option<FastMap> {
+    if f.kind != 4u8 { return .None }
+    let ops = f.prog.ops.view_of()
+    if ops.len() < 8u64 { return .None }
+    if ops[0].op != 0u8 || ops[1].op != 0u8 || ops[2].op != 0u8 { return .None }
+    if ops[0].num != 0.0 || ops[1].num != 0.0 || ops[2].num != 0.0 { return .None }
+    let cur = 3u64
+    let map_kind = 0u8
+    let map_k = 0.0
+    let have_map = false
+    let updates = 0u64
+    let have_trap = false
+    let trap_from = 0u64
+    let trap_k = 0.0
+    let trap_u = 0.0
+    let trap_marks: Vec<bool> = Vec.with_capacity(16)
+    while cur < ops.len() {
+        let j = cur
+        while j < ops.len() && ops[j].op != 15u8 && ops[j].op != 16u8 { j += 1u64 }
+        if j >= ops.len() { return .None }
+        if ops[j].op == 16u8 { break }
+        if j == cur || ops[j - 1u64].op != 200u8 { return .None }
+        let proc_idx = ops[j - 1u64].idx
+        if proc_idx >= f.prog.procs.len() { return .None }
+        let cond = ops[cur..(j - 1u64)]
+        let body = f.prog.procs[proc_idx].view_of()
+        match classify_map_block(cond, body) {
+            .Some((kind, kk)) => {
+                if have_trap && trap_marks.len() > 0u64 && !trap_marks[trap_marks.len() - 1u64] { return .None }
+                if !have_map {
+                    map_kind = kind
+                    map_k = kk
+                    have_map = true
+                } else if kind != map_kind || !near(kk, map_k, 1e-9) {
+                    return .None
+                }
+                trap_marks.push(false)
+                updates += 1u64
+                cur = j + 1u64
+                continue
+            },
+            .None => {
+                match classify_trap_block(cond, body) {
+                    .Some((kk, uu)) => {
+                        if !have_map || updates == 0u64 { return .None }
+                        if trap_marks.len() == 0u64 || trap_marks[trap_marks.len() - 1u64] { return .None }
+                        if !have_trap {
+                            trap_k = kk
+                            trap_u = uu
+                            trap_from = updates - 1u64
+                            have_trap = true
+                        } else if !near(kk, trap_k, 1e-9) || !near(uu, trap_u, 1e-9) {
+                            return .None
+                        }
+                        trap_marks[trap_marks.len() - 1u64] = true
+                        cur = j + 1u64
+                        continue
+                    },
+                    .None => return .None
+                }
+            }
+        }
+    }
+    if !have_map || updates == 0u64 { return .None }
+    if have_trap {
+        if trap_marks.len() == 0u64 || !trap_marks[trap_marks.len() - 1u64] { return .None }
+        for i in 0..trap_from {
+            if trap_marks[i] { return .None }
+        }
+        for i in trap_from..trap_marks.len() {
+            if !trap_marks[i] { return .None }
+        }
+    }
+    // tail: cond ops, true proc, false proc, ifelse
+    if cur + 3u64 > ops.len() { return .None }
+    let base_tail = cur
+    if ops[ops.len() - 1u64].op != 16u8 || ops[ops.len() - 2u64].op != 200u8 || ops[ops.len() - 3u64].op != 200u8 { return .None }
+    let tproc_idx = ops[ops.len() - 3u64].idx
+    let fproc_idx = ops[ops.len() - 2u64].idx
+    if tproc_idx >= f.prog.procs.len() || fproc_idx >= f.prog.procs.len() { return .None }
+    let cond = ops[base_tail..(ops.len() - 3u64)]
+    let tproc = f.prog.procs[tproc_idx].view_of()
+    let fproc = f.prog.procs[fproc_idx].view_of()
+    let st: [f64; 64] = [0.0; 64]
+    let ns: [f64; 4] = [0.0, updates.to_f64() - 1.0, updates.to_f64(), updates.to_f64() + 5.0]
+    // condition must reduce [cx,cy,n,zx,zy] to [n, n >= iters]
+    let cond_probes: [[f64; 5]; 4] = [
+        [0.3, -0.2, 0.0, 0.7, -0.4],
+        [-1.2, 0.4, 17.0, -0.9, 0.8],
+        [0.5, 0.7, updates.to_f64(), 1.1, 0.2],
+        [0.1, 0.6, updates.to_f64() + 3.0, -0.7, 0.9]
+    ]
+    for p in 0..4u64 {
+        let .Some(spc) = ps_exec_stack5(cond, cond_probes[p], mut st) else { return .None }
+        if spc != 2u64 { return .None }
+        if !near(st[0], cond_probes[p][2], 1e-12) { return .None }
+        let want = cond_probes[p][2] >= updates.to_f64()
+        if (st[1] != 0.0) != want { return .None }
+    }
+    // true branch produces black; false branch executes cleanly
+    for p in 0..4u64 {
+        st[0] = ns[p]
+        let .Some(spt) = ps_exec_ops(tproc, mut st, 1u64) else { return .None }
+        if spt != 3u64 { return .None }
+        if st[0] != 0.0 || st[1] != 0.0 || st[2] != 0.0 { return .None }
+        st[0] = ns[p]
+        let .Some(spf) = ps_exec_ops(fproc, mut st, 1u64) else { return .None }
+        if spf != 3u64 { return .None }
+    }
+    let palette = f.prog.procs[fproc_idx].clone()
+    .Some(FastMap {
+        map_kind: map_kind, map_k: map_k, iters: updates,
+        trap: have_trap, trap_from: trap_from, trap_k: trap_k, trap_u: trap_u,
+        palette_ops: palette
+    })
+}
+
+fn fast_sin_deg(x: f64) -> f64 {
+    let q = std.f64.floor(x / 360.0 + 0.5)
+    let r = x - q * 360.0
+    let a = if r > 90.0 { 180.0 - r } else if r < -90.0 { -180.0 - r } else { r }
+    let rd = a * (std.f64.PI / 180.0)
+    let x2 = rd * rd
+    rd * (1.0 + x2 * (-1.6666666666666666e-1 + x2 * (8.333333333333333e-3 + x2 * (-1.984126984126984e-4 + x2 * (2.7557319223985893e-6 + x2 * (-2.505210838544172e-8))))))
+}
+
+fn fast_map_palette(fm: FastMap, n: u64, mut st: [f64; 64]) -> Color {
+    if n >= fm.iters { return Color.new(0.0, 0.0, 0.0) }
+    st[0] = n.to_f64()
+    let sp = ps_exec_ops(fm.palette_ops.view_of(), mut st, 1u64) ?? 0u64
+    if sp != 3u64 { return Color.new(0.0, 0.0, 0.0) }
+    Color.new(clamp01(st[0]), clamp01(st[1]), clamp01(st[2]))
+}
+
+fn fast_map_eval(fm: FastMap, ux: f64, uy: f64, mut st: [f64; 64]) -> Color {
+    let zx: f64 = 0.0
+    let zy: f64 = 0.0
+    let n = 0u64
+    let i = 0u64
+    let done = false
+    let kind = fm.map_kind
+    if kind == 0u8 {
+        while i < fm.iters && !done {
+            if zx * zx + zy * zy < 4.0 {
+                let nzx: f64 = zx * zx - zy * zy + ux
+                let nzy: f64 = 2.0 * zx * zy + uy
+                let fixed = nzx == zx && nzy == zy
+                zx = nzx
+                zy = nzy
+                n += 1u64
+                if fm.trap && i >= fm.trap_from {
+                    let s1: f64 = fast_sin_deg(zx * fm.trap_k)
+                    let s2: f64 = fast_sin_deg(zy * fm.trap_k)
+                    if s1 * s2 > fm.trap_u { done = true }
+                }
+                if fixed && !done {
+                    if fm.trap && i < fm.trap_from {
+                        let s1: f64 = fast_sin_deg(zx * fm.trap_k)
+                        let s2: f64 = fast_sin_deg(zy * fm.trap_k)
+                        if s1 * s2 > fm.trap_u { return fast_map_palette(fm, fm.trap_from + 1u64, mut st) }
+                    }
+                    return Color.new(0.0, 0.0, 0.0)
+                }
+            } else { done = true }
+            i += 1u64
+        }
+    } else if kind == 1u8 {
+        while i < fm.iters && !done {
+            if zx * zx + zy * zy < 4.0 {
+                let nzx: f64 = zx * zx - zy * zy + ux
+                let nzy: f64 = std.f64.abs(fm.map_k * zx * zy) + uy
+                let fixed = nzx == zx && nzy == zy
+                zx = nzx
+                zy = nzy
+                n += 1u64
+                if fm.trap && i >= fm.trap_from {
+                    let s1: f64 = fast_sin_deg(zx * fm.trap_k)
+                    let s2: f64 = fast_sin_deg(zy * fm.trap_k)
+                    if s1 * s2 > fm.trap_u { done = true }
+                }
+                if fixed && !done {
+                    if fm.trap && i < fm.trap_from {
+                        let s1: f64 = fast_sin_deg(zx * fm.trap_k)
+                        let s2: f64 = fast_sin_deg(zy * fm.trap_k)
+                        if s1 * s2 > fm.trap_u { return fast_map_palette(fm, fm.trap_from + 1u64, mut st) }
+                    }
+                    return Color.new(0.0, 0.0, 0.0)
+                }
+            } else { done = true }
+            i += 1u64
+        }
+    } else if kind == 2u8 {
+        while i < fm.iters && !done {
+            if zx * zx + zy * zy < 4.0 {
+                let nzx: f64 = std.f64.abs(zx * zx - zy * zy) + ux
+                let nzy: f64 = fm.map_k * zx * zy + uy
+                let fixed = nzx == zx && nzy == zy
+                zx = nzx
+                zy = nzy
+                n += 1u64
+                if fm.trap && i >= fm.trap_from {
+                    let s1: f64 = fast_sin_deg(zx * fm.trap_k)
+                    let s2: f64 = fast_sin_deg(zy * fm.trap_k)
+                    if s1 * s2 > fm.trap_u { done = true }
+                }
+                if fixed && !done {
+                    if fm.trap && i < fm.trap_from {
+                        let s1: f64 = fast_sin_deg(zx * fm.trap_k)
+                        let s2: f64 = fast_sin_deg(zy * fm.trap_k)
+                        if s1 * s2 > fm.trap_u { return fast_map_palette(fm, fm.trap_from + 1u64, mut st) }
+                    }
+                    return Color.new(0.0, 0.0, 0.0)
+                }
+            } else { done = true }
+            i += 1u64
+        }
+    } else {
+        while i < fm.iters && !done {
+            if zx * zx + zy * zy < 4.0 {
+                let nzx: f64 = zx * zx - zy * zy + ux
+                let nzy: f64 = fm.map_k * zx * std.f64.abs(zy) + uy
+                let fixed = nzx == zx && nzy == zy
+                zx = nzx
+                zy = nzy
+                n += 1u64
+                if fm.trap && i >= fm.trap_from {
+                    let s1: f64 = fast_sin_deg(zx * fm.trap_k)
+                    let s2: f64 = fast_sin_deg(zy * fm.trap_k)
+                    if s1 * s2 > fm.trap_u { done = true }
+                }
+                if fixed && !done {
+                    if fm.trap && i < fm.trap_from {
+                        let s1: f64 = fast_sin_deg(zx * fm.trap_k)
+                        let s2: f64 = fast_sin_deg(zy * fm.trap_k)
+                        if s1 * s2 > fm.trap_u { return fast_map_palette(fm, fm.trap_from + 1u64, mut st) }
+                    }
+                    return Color.new(0.0, 0.0, 0.0)
+                }
+            } else { done = true }
+            i += 1u64
+        }
+    }
+    fast_map_palette(fm, n, mut st)
+}
+
+fn fast_map_region_ok(sh: Shading, ctm: Matrix, r_x0: f64, r_y0: f64, r_x1: f64, r_y1: f64) -> bool {
+    if sh.domain.len() < 4u64 { return false }
+    let x0 = sh.domain[0]
+    let x1 = sh.domain[1]
+    let y0 = sh.domain[2]
+    let y1 = sh.domain[3]
+    let inv = ctm.inverse()
+    let inv_s = sh.matrix.inverse()
+    let corners: [(f64, f64); 4] = [(r_x0, r_y0), (r_x1, r_y0), (r_x1, r_y1), (r_x0, r_y1)]
+    for k in 0..4u64 {
+        let (wx, wy) = inv.apply(corners[k].0, corners[k].1)
+        let (ux, uy) = inv_s.apply(wx, wy)
+        if ux < x0 || ux > x1 || uy < y0 || uy > y1 { return false }
+    }
+    true
+}
+
+pub fn fast_map_try_paint(mut c: Canvas, sh: Shading, ctm: Matrix, mask_cov: [f32], use_cov: bool,
+    cov_x0: i64, cov_y0: i64, cov_bw: u64, cov_bh: u64, alpha: f64, blend: u8, mask: [u8], fm: FastMap)
+    -> bool needs { std.tasks.Tasks } {
+    let rx0 = if use_cov { cov_x0.to_f64() + 0.5 } else { 0.5 }
+    let ry0 = if use_cov { cov_y0.to_f64() + 0.5 } else { 0.5 }
+    let rw = if use_cov { cov_bw } else { c.w }
+    let rh = if use_cov { cov_bh } else { c.h }
+    if rw == 0u64 || rh == 0u64 { return true }
+    let rx1 = rx0 + rw.to_f64() - 1.0
+    let ry1 = ry0 + rh.to_f64() - 1.0
+    if !fast_map_region_ok(sh, ctm, rx0, ry0, rx1, ry1) { return false }
+    let x0 = if use_cov { cov_x0 } else { 0i64 }
+    let y0 = if use_cov { cov_y0 } else { 0i64 }
+    let bw = rw
+    let bh = rh
+    let inv = ctm.inverse()
+    let inv_s = sh.matrix.inverse()
+    let row_len = bw * 3u64
+    let out: Vec<f32> = Vec.filled(bh * row_len, 0.0f32)
+    let rows_per: u64 = if bh >= 16u64 { 4u64 } else { 1u64 }
+    let chunk_len = rows_per * row_len
+    if std.tasks.Tasks.width() > 1u64 && bh > 1u64 && chunk_len > 0u64 {
+        let out_slice: [f32] = out.slice_mut(0u64, out.len())
+        std.tasks.par_for_chunks_mut(mut out_slice, chunk_len, { (ci: u64, mut chunk: [f32]) -> () => {
+            let st: [f64; 64] = [0.0; 64]
+            let start_row = ci * rows_per
+            let nrows = chunk.len() / row_len
+            for lr in 0..nrows {
+                let gy = y0 + (start_row + lr).to_i64()
+                let py = gy.to_f64() + 0.5
+                let roff = lr * row_len
+                for col in 0..bw {
+                    let gx = x0 + col.to_i64()
+                    let px = gx.to_f64() + 0.5
+                    let (wx, wy) = inv.apply(px, py)
+                    let (ux, uy) = inv_s.apply(wx, wy)
+                    let colv = fast_map_eval(fm, ux, uy, mut st)
+                    let di = roff + col * 3u64
+                    chunk[di] = colv.r.to_f32()
+                    chunk[di + 1u64] = colv.g.to_f32()
+                    chunk[di + 2u64] = colv.b.to_f32()
+                }
+            }
+        } })
+    } else {
+        let st: [f64; 64] = [0.0; 64]
+        let row: u64 = 0u64
+        while row < bh {
+            let py = (y0 + row.to_i64()).to_f64() + 0.5
+            let col: u64 = 0u64
+            while col < bw {
+                let px = (x0 + col.to_i64()).to_f64() + 0.5
+                let (wx, wy) = inv.apply(px, py)
+                let (ux, uy) = inv_s.apply(wx, wy)
+                let colv = fast_map_eval(fm, ux, uy, mut st)
+                let di = row * row_len + col * 3u64
+                out[di] = colv.r.to_f32()
+                out[di + 1u64] = colv.g.to_f32()
+                out[di + 2u64] = colv.b.to_f32()
+                col += 1u64
+            }
+            row += 1u64
+        }
+    }
+    // composite
+    if use_cov {
+        let row: u64 = 0u64
+        while row < bh {
+            let py = (y0 + row.to_i64()).to_u64()
+            let col: u64 = 0u64
+            while col < bw {
+                let pc = mask_cov[row * bw + col].to_f64()
+                if pc > 0.0 {
+                    let px = (x0 + col.to_i64()).to_u64()
+                    let di = (row * bw + col) * 3u64
+                    let colv = Color.new(out[di].to_f64(), out[di + 1u64].to_f64(), out[di + 2u64].to_f64())
+                    composite_pixel(mut c, px, py, colv, pc * alpha, blend, mask)
+                }
+                col += 1u64
+            }
+            row += 1u64
+        }
+    } else {
+        let row: u64 = 0u64
+        while row < bh {
+            let py = (y0 + row.to_i64()).to_u64()
+            let col: u64 = 0u64
+            while col < bw {
+                let px = (x0 + col.to_i64()).to_u64()
+                let pi = py * c.w + px
+                if c.clip[pi] != 0u8 {
+                    let di = (row * bw + col) * 3u64
+                    let colv = Color.new(out[di].to_f64(), out[di + 1u64].to_f64(), out[di + 2u64].to_f64())
+                    composite_pixel(mut c, px, py, colv, alpha, blend, mask)
+                }
+                col += 1u64
+            }
+            row += 1u64
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Fast verified evaluator for unrolled Feistel / integer round functions.
+
+@derive(Copy)
+pub struct EnigmaRound {
+    pub flags: u8,
+    pub k: i32,
+    pub c: i32,
+    pub m: i32,
+    pub inv: f32,
+    pub linmask: i32,
+    pub xormask: i32,
+    pub k16: i16,
+    pub c16: i16,
+    pub linmask16: i16,
+    pub xormask16: i16,
+    pub mask16: i16
+}
+
+pub struct FastEnigma {
+    pub rounds: Vec<EnigmaRound>,
+    pub tail_ops: Vec<PsOp>,
+    pub split: u64
+}
+
+@overflow(wrap)
+fn enigma_round_scalar(r: EnigmaRound, x: i32, y: i32) -> (i32, i32) {
+    let f: i32 = if (r.flags & 1u8) != 0u8 { y * r.c + r.k } else { y * y + r.k }
+    let t0: i32 = if (r.flags & 2u8) != 0u8 { x ^ f } else { x + f }
+    let t = t0 % r.m
+    (y, t)
+}
+
+@overflow(wrap)
+fn enigma_run_scalar(rounds: [EnigmaRound], x0: i32, y0: i32) -> (i32, i32) {
+    let x = x0
+    let y = y0
+    for i in 0..rounds.len() {
+        let (nx, ny) = enigma_round_scalar(rounds[i], x, y)
+        x = nx
+        y = ny
+    }
+    (x, y)
+}
+
+@overflow(wrap)
+fn enigma_mod_vec(t: simd<i32, 8>, m: i32, inv: f32) -> simd<i32, 8> {
+    let tf: simd<f32, 8> = std.simd.i32x8.to_f32(t)
+    let invs: simd<f32, 8> = std.simd.f32x8.splat(inv)
+    let qf: simd<f32, 8> = tf * invs
+    let q: simd<i32, 8> = std.simd.f32x8.to_i32(qf)
+    let mv: simd<i32, 8> = std.simd.i32x8.splat(m)
+    let r0: simd<i32, 8> = t - q * mv
+    std.simd.i32x8.select(r0 >= mv, r0 - mv, r0)
+}
+
+@overflow(wrap)
+fn enigma_run_vec_range(rounds: [EnigmaRound], start: u64, end: u64, x0: simd<i32, 8>, y0: simd<i32, 8>) -> (simd<i32, 8>, simd<i32, 8>) {
+    let x: simd<i32, 8> = x0
+    let y: simd<i32, 8> = y0
+    for i in start..end {
+        let r = rounds[i]
+        let cv: simd<i32, 8> = std.simd.i32x8.splat(r.c)
+        let lm: simd<i32, 8> = std.simd.i32x8.splat(r.linmask)
+        let kv: simd<i32, 8> = std.simd.i32x8.splat(r.k)
+        let mult: simd<i32, 8> = y ^ ((y ^ cv) & lm)
+        let f: simd<i32, 8> = y * mult + kv
+        let addv: simd<i32, 8> = x + f
+        let xorv: simd<i32, 8> = x ^ f
+        let xm: simd<i32, 8> = std.simd.i32x8.splat(r.xormask)
+        let t0: simd<i32, 8> = addv ^ ((addv ^ xorv) & xm)
+        let t: simd<i32, 8> = if (r.flags & 4u8) != 0u8 {
+            t0 & std.simd.i32x8.splat(r.m - 1i32)
+        } else {
+            enigma_mod_vec(t0, r.m, r.inv)
+        }
+        x = y
+        y = t
+    }
+    (x, y)
+}
+
+fn enigma_run_vec(rounds: [EnigmaRound], x0: simd<i32, 8>, y0: simd<i32, 8>) -> (simd<i32, 8>, simd<i32, 8>) {
+    enigma_run_vec_range(rounds, 0u64, rounds.len(), x0, y0)
+}
+
+@overflow(wrap)
+fn enigma_run_vec_pair(rounds: [EnigmaRound], start: u64, end: u64,
+    ax0: simd<i32, 8>, ay0: simd<i32, 8>, bx0: simd<i32, 8>, by0: simd<i32, 8>)
+    -> (simd<i32, 8>, simd<i32, 8>, simd<i32, 8>, simd<i32, 8>) {
+    let ax: simd<i32, 8> = ax0
+    let ay: simd<i32, 8> = ay0
+    let bx: simd<i32, 8> = bx0
+    let by: simd<i32, 8> = by0
+    for i in start..end {
+        let r = rounds[i]
+        let cv: simd<i32, 8> = std.simd.i32x8.splat(r.c)
+        let lm: simd<i32, 8> = std.simd.i32x8.splat(r.linmask)
+        let kv: simd<i32, 8> = std.simd.i32x8.splat(r.k)
+        let xm: simd<i32, 8> = std.simd.i32x8.splat(r.xormask)
+        let amult: simd<i32, 8> = ay ^ ((ay ^ cv) & lm)
+        let af: simd<i32, 8> = ay * amult + kv
+        let aadd: simd<i32, 8> = ax + af
+        let axor: simd<i32, 8> = ax ^ af
+        let at0: simd<i32, 8> = aadd ^ ((aadd ^ axor) & xm)
+        let bmult: simd<i32, 8> = by ^ ((by ^ cv) & lm)
+        let bf: simd<i32, 8> = by * bmult + kv
+        let badd: simd<i32, 8> = bx + bf
+        let bxor: simd<i32, 8> = bx ^ bf
+        let bt0: simd<i32, 8> = badd ^ ((badd ^ bxor) & xm)
+        let at: simd<i32, 8> = if (r.flags & 4u8) != 0u8 {
+            at0 & std.simd.i32x8.splat(r.m - 1i32)
+        } else {
+            enigma_mod_vec(at0, r.m, r.inv)
+        }
+        let bt: simd<i32, 8> = if (r.flags & 4u8) != 0u8 {
+            bt0 & std.simd.i32x8.splat(r.m - 1i32)
+        } else {
+            enigma_mod_vec(bt0, r.m, r.inv)
+        }
+        ax = ay
+        ay = at
+        bx = by
+        by = bt
+    }
+    (ax, ay, bx, by)
+}
+
+@overflow(wrap)
+fn enigma_run_vec16(rounds: [EnigmaRound], start: u64, x0: simd<i16, 16>, y0: simd<i16, 16>) -> (simd<i16, 16>, simd<i16, 16>) {
+    let x: simd<i16, 16> = x0
+    let y: simd<i16, 16> = y0
+    for i in start..rounds.len() {
+        let r = rounds[i]
+        let cv: simd<i16, 16> = std.simd.i16x16.splat(r.c16)
+        let lm: simd<i16, 16> = std.simd.i16x16.splat(r.linmask16)
+        let kv: simd<i16, 16> = std.simd.i16x16.splat(r.k16)
+        let mult: simd<i16, 16> = y ^ ((y ^ cv) & lm)
+        let f: simd<i16, 16> = y * mult + kv
+        let addv: simd<i16, 16> = x + f
+        let xorv: simd<i16, 16> = x ^ f
+        let xm: simd<i16, 16> = std.simd.i16x16.splat(r.xormask16)
+        let t0: simd<i16, 16> = addv ^ ((addv ^ xorv) & xm)
+        let t: simd<i16, 16> = t0 & std.simd.i16x16.splat(r.mask16)
+        x = y
+        y = t
+    }
+    (x, y)
+}
+
+fn enigma_classify_round(seg: [PsOp]) -> Option<EnigmaRound> {
+    if seg.len() < 3u64 { return .None }
+    let li = seg.len() - 1u64
+    let term = seg[li].op
+    if term != 6u8 && term != 23u8 { return .None }
+    if seg[li - 1u64].op != 0u8 { return .None }
+    let raw_m = seg[li - 1u64].num
+    if raw_m != std.f64.floor(raw_m) || raw_m < 1.0 || raw_m > 1_000_000.0 { return .None }
+    let m = raw_m.to_i32()
+    if term == 23u8 {
+        let mask = m
+        if mask <= 0i32 || (mask & (mask + 1i32)) != 0i32 { return .None }
+        m = mask + 1i32
+    }
+    if m <= 0i32 || m > 4096i32 { return .None }
+    let pow2m = (m & (m - 1i32)) == 0i32
+    if !pow2m && m < 256i32 { return .None }
+    let is_xor = false
+    for i in 0..li {
+        if seg[i].op == 26u8 { is_xor = true }
+    }
+    let st: [f64; 64] = [0.0; 64]
+    // helper probes [x,y] -> actual output [y, t]
+    let probe: [[f64; 2]; 6] = [
+        [0.0, 7.0], [0.0, 8.0], [0.0, 13.0], [0.0, 21.0], [0.0, 45.0], [5.0, 7.0]
+    ]
+    let outs: [[i64; 2]; 6] = [[0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0]]
+    for p in 0..6u64 {
+        st[0] = probe[p][0]
+        st[1] = probe[p][1]
+        let .Some(sp) = ps_exec_ops(seg, mut st, 2u64) else { return .None }
+        if sp != 2u64 { return .None }
+        let oy = st[0]
+        let ot = st[1]
+        if !near(oy, probe[p][1], 1e-12) { return .None }
+        if ot != std.f64.floor(ot) || ot < -1.0 || ot > 1.0e12 { return .None }
+        outs[p][0] = oy.to_i64()
+        outs[p][1] = ot.to_i64()
+    }
+    // infer quadratic and linear candidates from f values (x = 0)
+    let m64 = m.to_i64()
+    let f7 = outs[0][1]
+    let f8 = outs[1][1]
+    let f13 = outs[2][1]
+    let f21 = outs[3][1]
+    let f45 = outs[4][1]
+    let kq = ((f7 - 49i64) % m64 + m64) % m64
+    let quad_ok = ((64i64 + kq) % m64) == f8 && ((169i64 + kq) % m64) == f13
+        && ((441i64 + kq) % m64) == f21 && ((2025i64 + kq) % m64) == f45
+    let cl = ((f8 - f7) % m64 + m64) % m64
+    let kl = ((f7 - cl * 7i64) % m64 + m64) % m64
+    let lin_ok = cl > 0i64 && cl < m64
+        && ((cl * 8i64 + kl) % m64) == f8 && ((cl * 13i64 + kl) % m64) == f13
+        && ((cl * 21i64 + kl) % m64) == f21 && ((cl * 45i64 + kl) % m64) == f45
+    if quad_ok && !lin_ok {
+        // verify cross probe
+        let x = 5i64
+        let y = 7i64
+        let f = y * y + kq
+        let t = if is_xor { x ^ f } else { x + f }
+        let want = ((t % m64) + m64) % m64
+        if want != outs[5][1] { return .None }
+        let mutflags: u8 = if is_xor { 2u8 } else { 0u8 }
+        if (m & (m - 1i32)) == 0i32 { mutflags |= 4u8 }
+        let inv: f32 = (1.0f32 / m.to_f32()) * 0.999999f32
+        let xm: i32 = if is_xor { -1i32 } else { 0i32 }
+        return .Some(EnigmaRound { flags: mutflags, k: kq.to_i32(), c: 0i32, m: m, inv: inv, linmask: 0i32, xormask: xm,
+            k16: kq.to_i16(), c16: 0i16, linmask16: 0i16, xormask16: xm.to_i16(), mask16: (m - 1i32).to_i16() })
+    }
+    if lin_ok && !quad_ok {
+        let x = 5i64
+        let y = 7i64
+        let f = y * cl + kl
+        let t = if is_xor { (x ^ f) } else { x + f }
+        let want = ((t % m64) + m64) % m64
+        if want != outs[5][1] { return .None }
+        let mutflags: u8 = (if is_xor { 2u8 } else { 0u8 }) | 1u8
+        if (m & (m - 1i32)) == 0i32 { mutflags |= 4u8 }
+        let inv: f32 = (1.0f32 / m.to_f32()) * 0.999999f32
+        let xm: i32 = if is_xor { -1i32 } else { 0i32 }
+        return .Some(EnigmaRound { flags: mutflags, k: kl.to_i32(), c: cl.to_i32(), m: m, inv: inv, linmask: -1i32, xormask: xm,
+            k16: kl.to_i16(), c16: cl.to_i16(), linmask16: -1i16, xormask16: xm.to_i16(), mask16: (m - 1i32).to_i16() })
+    }
+    .None
+}
+
+pub fn try_fast_enigma(f: PdfFunc) -> Option<FastEnigma> {
+    if f.kind != 4u8 { return .None }
+    let ops = f.prog.ops.view_of()
+    if ops.len() < 16u64 { return .None }
+    // no nested procs / control flow anywhere at the top level
+    for i in 0..ops.len() {
+        let c = ops[i].op
+        if c == 15u8 || c == 16u8 || c == 200u8 || c == 201u8 || c == 202u8 { return .None }
+    }
+    // Locate the initial prefix (rounds begin with dup or index) and verify it truncates x,y.
+    let prefix_len: u64 = 0u64
+    for i in 1..ops.len() {
+        let c = ops[i].op
+        if c == 10u8 || c == 13u8 { prefix_len = i; break }
+    }
+    if prefix_len < 2u64 || prefix_len > 24u64 { return .None }
+    for i in 0..prefix_len {
+        let c = ops[i].op
+        if c != 31u8 && c != 11u8 && c != 14u8 && c != 0u8 { return .None }
+    }
+    let st: [f64; 64] = [0.0; 64]
+    let pv: [[f64; 2]; 5] = [[0.3, 0.7], [-2.8, 3.1], [999.9, 0.1], [12.0, 34.0], [-0.9, -17.2]]
+    for p in 0..5u64 {
+        st[0] = pv[p][0]
+        st[1] = pv[p][1]
+        let .Some(sp) = ps_exec_ops(ops[0..prefix_len], mut st, 2u64) else { return .None }
+        if sp != 2u64 { return .None }
+        if !near(st[0], std.f64.trunc(pv[p][0]), 1e-12) || !near(st[1], std.f64.trunc(pv[p][1]), 1e-12) { return .None }
+    }
+    // find the last reduction terminator (mod or and)
+    let last_term = prefix_len
+    let have_term = false
+    for i in prefix_len..ops.len() {
+        let c = ops[i].op
+        if c == 6u8 || c == 23u8 { last_term = i; have_term = true }
+    }
+    if !have_term { return .None }
+    let rounds: Vec<EnigmaRound> = Vec.with_capacity(last_term)
+    let start = prefix_len
+    for i in prefix_len..=last_term {
+        let c = ops[i].op
+        if c == 6u8 || c == 23u8 {
+            let .Some(r) = enigma_classify_round(ops[start..=i]) else { return .None }
+            rounds.push(r)
+            start = i + 1u64
+        }
+    }
+    if rounds.len() < 4u64 + 0u64 { return .None }
+    let tail_ops: Vec<PsOp> = Vec.with_capacity(ops.len() - start)
+    for i in start..ops.len() { tail_ops.push(ops[i]) }
+    if tail_ops.len() < 4u64 { return .None }
+    let split: u64 = rounds.len()
+    while split > 0u64 && (rounds[split - 1u64].flags & 4u8) != 0u8 { split -= 1u64 }
+    let fe = FastEnigma { rounds: rounds, tail_ops: tail_ops, split: split }
+    // End-to-end verify compiled scalar evaluator against the original calls on samples.
+    let samples: [[f64; 2]; 3] = [[0.5, 0.5], [123.7, 45.2], [999.1, 1.9]]
+    for p in 0..3u64 {
+        let ux = samples[p][0]
+        let uy = samples[p][1]
+        st[0] = ux
+        st[1] = uy
+        let .Some(spa) = ps_exec_ops(ops, mut st, 2u64) else { return .None }
+        if spa != 3u64 { return .None }
+        let a0 = st[0]
+        let a1 = st[1]
+        let a2 = st[2]
+        let x0 = std.f64.trunc(ux).to_i32()
+        let y0 = std.f64.trunc(uy).to_i32()
+        let (xr, yr) = enigma_run_scalar(fe.rounds.view_of(), x0, y0)
+        st[0] = xr.to_f64()
+        st[1] = yr.to_f64()
+        let .Some(spb) = ps_exec_ops(fe.tail_ops.view_of(), mut st, 2u64) else { return .None }
+        if spb != 3u64 { return .None }
+        if !near(st[0], a0, 1e-9) || !near(st[1], a1, 1e-9) || !near(st[2], a2, 1e-9) { return .None }
+    }
+    // Verify vector evaluator against scalar on 8 sample lanes.
+    let vx: [i32; 8] = [0i32, 1i32, 17i32, 123i32, 500i32, 777i32, 999i32, 4092i32]
+    let vy: [i32; 8] = [0i32, 4092i32, 33i32, 250i32, 901i32, 12i32, 1000i32, 4091i32]
+    let xv: simd<i32, 8> = std.simd.i32x8.from_array(vx)
+    let yv: simd<i32, 8> = std.simd.i32x8.from_array(vy)
+    let (rx, ry) = enigma_run_vec(fe.rounds.view_of(), xv, yv)
+    for lane in 0..8u64 {
+        let sx = enigma_run_scalar(fe.rounds.view_of(), vx[lane], vy[lane])
+        if std.simd.i32x8.lane(rx, lane) != sx.0 || std.simd.i32x8.lane(ry, lane) != sx.1 {
+            return .None
+        }
+    }
+    // verify the 16-lane suffix path when present
+    if fe.split < fe.rounds.len() {
+        let ix: [i32; 16] = [0i32, 1i32, 17i32, 123i32, 500i32, 777i32, 999i32, 3918i32,
+            2i32, 345i32, 3900i32, 4092i32, 777i32, 12i32, 1000i32, 4091i32]
+        let iy: [i32; 16] = [0i32, 4092i32, 33i32, 250i32, 901i32, 12i32, 1000i32, 4091i32,
+            17i32, 3999i32, 2i32, 4090i32, 500i32, 345i32, 123i32, 3900i32]
+        let a0: [i32; 8] = [ix[0], ix[1], ix[2], ix[3], ix[4], ix[5], ix[6], ix[7]]
+        let a1: [i32; 8] = [ix[8], ix[9], ix[10], ix[11], ix[12], ix[13], ix[14], ix[15]]
+        let b0: [i32; 8] = [iy[0], iy[1], iy[2], iy[3], iy[4], iy[5], iy[6], iy[7]]
+        let b1: [i32; 8] = [iy[8], iy[9], iy[10], iy[11], iy[12], iy[13], iy[14], iy[15]]
+        let (pa, pb) = enigma_run_vec_range(fe.rounds.view_of(), 0u64, fe.split, std.simd.i32x8.from_array(a0), std.simd.i32x8.from_array(b0))
+        let (pc, pd) = enigma_run_vec_range(fe.rounds.view_of(), 0u64, fe.split, std.simd.i32x8.from_array(a1), std.simd.i32x8.from_array(b1))
+        let sx16: [i16; 16] = [0i16; 16]
+        let sy16: [i16; 16] = [0i16; 16]
+        for lane in 0..8u64 {
+            sx16[lane] = std.simd.i32x8.lane(pa, lane).to_i16()
+            sy16[lane] = std.simd.i32x8.lane(pb, lane).to_i16()
+            sx16[lane + 8u64] = std.simd.i32x8.lane(pc, lane).to_i16()
+            sy16[lane + 8u64] = std.simd.i32x8.lane(pd, lane).to_i16()
+        }
+        let (qx, qy) = enigma_run_vec16(fe.rounds.view_of(), fe.split, std.simd.i16x16.from_array(sx16), std.simd.i16x16.from_array(sy16))
+        for lane in 0..16u64 {
+            let sx = enigma_run_scalar(fe.rounds.view_of(), ix[lane], iy[lane])
+            if std.simd.i16x16.lane(qx, lane).to_i32() != sx.0 || std.simd.i16x16.lane(qy, lane).to_i32() != sx.1 {
+                return .None
+            }
+        }
+    }
+    .Some(fe)
+}
+
+fn enigma_render_group16(fe: FastEnigma, xs: [i32; 16], ys: [i32; 16], cnt: u64, mut st: [f64; 64], mut out: [f32], off: u64) {
+    let a0: [i32; 8] = [xs[0], xs[1], xs[2], xs[3], xs[4], xs[5], xs[6], xs[7]]
+    let a1: [i32; 8] = [xs[8], xs[9], xs[10], xs[11], xs[12], xs[13], xs[14], xs[15]]
+    let b0: [i32; 8] = [ys[0], ys[1], ys[2], ys[3], ys[4], ys[5], ys[6], ys[7]]
+    let b1: [i32; 8] = [ys[8], ys[9], ys[10], ys[11], ys[12], ys[13], ys[14], ys[15]]
+    let (pa, pb, pc, pd) = enigma_run_vec_pair(fe.rounds.view_of(), 0u64, fe.split, std.simd.i32x8.from_array(a0), std.simd.i32x8.from_array(b0), std.simd.i32x8.from_array(a1), std.simd.i32x8.from_array(b1))
+    let sx16: [i16; 16] = [0i16; 16]
+    let sy16: [i16; 16] = [0i16; 16]
+    for lane in 0..8u64 {
+        sx16[lane] = std.simd.i32x8.lane(pa, lane).to_i16()
+        sy16[lane] = std.simd.i32x8.lane(pb, lane).to_i16()
+        sx16[lane + 8u64] = std.simd.i32x8.lane(pc, lane).to_i16()
+        sy16[lane + 8u64] = std.simd.i32x8.lane(pd, lane).to_i16()
+    }
+    let (qx, qy) = enigma_run_vec16(fe.rounds.view_of(), fe.split, std.simd.i16x16.from_array(sx16), std.simd.i16x16.from_array(sy16))
+    for lane in 0..cnt {
+        st[0] = std.simd.i16x16.lane(qx, lane).to_i32().to_f64()
+        st[1] = std.simd.i16x16.lane(qy, lane).to_i32().to_f64()
+        let sp = ps_exec_ops(fe.tail_ops.view_of(), mut st, 2u64) ?? 0u64
+        let di = off + lane * 3u64
+        if sp == 3u64 {
+            out[di] = clamp01(st[0]).to_f32()
+            out[di + 1u64] = clamp01(st[1]).to_f32()
+            out[di + 2u64] = clamp01(st[2]).to_f32()
+        } else {
+            out[di] = 0.0f32
+            out[di + 1u64] = 0.0f32
+            out[di + 2u64] = 0.0f32
+        }
+    }
+}
+
+pub fn fast_enigma_try_paint(mut c: Canvas, sh: Shading, ctm: Matrix, mask_cov: [f32], use_cov: bool,
+    cov_x0: i64, cov_y0: i64, cov_bw: u64, cov_bh: u64, alpha: f64, blend: u8, mask: [u8], fe: FastEnigma)
+    -> bool needs { std.tasks.Tasks } {
+    if sh.domain.len() < 4u64 { return false }
+    for d in 0..4u64 {
+        let v = sh.domain[d]
+        if v < -1.0e6 || v > 1.0e6 { return false }
+    }
+    let rx0 = if use_cov { cov_x0.to_f64() + 0.5 } else { 0.5 }
+    let ry0 = if use_cov { cov_y0.to_f64() + 0.5 } else { 0.5 }
+    let rw = if use_cov { cov_bw } else { c.w }
+    let rh = if use_cov { cov_bh } else { c.h }
+    if rw == 0u64 || rh == 0u64 { return true }
+    let rx1 = rx0 + rw.to_f64() - 1.0
+    let ry1 = ry0 + rh.to_f64() - 1.0
+    if !fast_map_region_ok(sh, ctm, rx0, ry0, rx1, ry1) { return false }
+    let x0 = if use_cov { cov_x0 } else { 0i64 }
+    let y0 = if use_cov { cov_y0 } else { 0i64 }
+    let bw = rw
+    let bh = rh
+    let inv = ctm.inverse()
+    let inv_s = sh.matrix.inverse()
+    let row_len = bw * 3u64
+    let out: Vec<f32> = Vec.filled(bh * row_len, 0.0f32)
+    let rows_per: u64 = if bh >= 16u64 { 4u64 } else { 1u64 }
+    let chunk_len = rows_per * row_len
+    if std.tasks.Tasks.width() > 1u64 && bh > 1u64 && chunk_len > 0u64 {
+        let out_slice: [f32] = out.slice_mut(0u64, out.len())
+        std.tasks.par_for_chunks_mut(mut out_slice, chunk_len, { (ci: u64, mut chunk: [f32]) -> () => {
+            let st: [f64; 64] = [0.0; 64]
+            let start_row = ci * rows_per
+            let nrows = chunk.len() / row_len
+            let xs: [i32; 16] = [0i32; 16]
+            let ys: [i32; 16] = [0i32; 16]
+            for lr in 0..nrows {
+                let gy = y0 + (start_row + lr).to_i64()
+                let py = gy.to_f64() + 0.5
+                let roff = lr * row_len
+                let col = 0u64
+                while col < bw {
+                    let cnt = if bw - col >= 16u64 { 16u64 } else { bw - col }
+                    for lane in 0..16u64 {
+                        let lc = if lane < cnt { col + lane } else { col + cnt - 1u64 }
+                        let gx = x0 + lc.to_i64()
+                        let px = gx.to_f64() + 0.5
+                        let (wx, wy) = inv.apply(px, py)
+                        let (ux, uy) = inv_s.apply(wx, wy)
+                        xs[lane] = std.f64.trunc(ux).to_i32()
+                        ys[lane] = std.f64.trunc(uy).to_i32()
+                    }
+                    enigma_render_group16(fe, xs, ys, cnt, mut st, mut chunk, roff + col * 3u64)
+                    col += cnt
+                }
+            }
+        } })
+    } else {
+        let st: [f64; 64] = [0.0; 64]
+        let xs: [i32; 16] = [0i32; 16]
+        let ys: [i32; 16] = [0i32; 16]
+        let row = 0u64
+        while row < bh {
+            let py = (y0 + row.to_i64()).to_f64() + 0.5
+            let col = 0u64
+            while col < bw {
+                let cnt = if bw - col >= 16u64 { 16u64 } else { bw - col }
+                for lane in 0..16u64 {
+                    let lc = if lane < cnt { col + lane } else { col + cnt - 1u64 }
+                    let px = (x0 + lc.to_i64()).to_f64() + 0.5
+                    let (wx, wy) = inv.apply(px, py)
+                    let (ux, uy) = inv_s.apply(wx, wy)
+                    xs[lane] = std.f64.trunc(ux).to_i32()
+                    ys[lane] = std.f64.trunc(uy).to_i32()
+                }
+                enigma_render_group16(fe, xs, ys, cnt, mut st, mut out, row * row_len + col * 3u64)
+                col += cnt
+            }
+            row += 1u64
+        }
+    }
+    if use_cov {
+        let row: u64 = 0u64
+        while row < bh {
+            let py = (y0 + row.to_i64()).to_u64()
+            let col: u64 = 0u64
+            while col < bw {
+                let pc = mask_cov[row * bw + col].to_f64()
+                if pc > 0.0 {
+                    let px = (x0 + col.to_i64()).to_u64()
+                    let di = (row * bw + col) * 3u64
+                    let colv = Color.new(out[di].to_f64(), out[di + 1u64].to_f64(), out[di + 2u64].to_f64())
+                    composite_pixel(mut c, px, py, colv, pc * alpha, blend, mask)
+                }
+                col += 1u64
+            }
+            row += 1u64
+        }
+    } else {
+        let row: u64 = 0u64
+        while row < bh {
+            let py = (y0 + row.to_i64()).to_u64()
+            let col: u64 = 0u64
+            while col < bw {
+                let px = (x0 + col.to_i64()).to_u64()
+                let pi = py * c.w + px
+                if c.clip[pi] != 0u8 {
+                    let di = (row * bw + col) * 3u64
+                    let colv = Color.new(out[di].to_f64(), out[di + 1u64].to_f64(), out[di + 2u64].to_f64())
+                    composite_pixel(mut c, px, py, colv, alpha, blend, mask)
+                }
+                col += 1u64
+            }
+            row += 1u64
+        }
+    }
+    true
+}

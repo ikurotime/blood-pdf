@@ -1,0 +1,76 @@
+namespace bloodpdf
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    provide { std.tasks.PoolTasks } {
+        run()?
+    }
+}
+
+fn emit(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(line)?
+}
+
+fn run() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() < 4u64 {
+        emit("usage: bloodpdf FILE.pdf LADO PX PREFIJO PAGINA...\n")?
+        return 2u8
+    }
+    let path = args[0].clone()
+    let lado: u64 = std.num.parse_u64(args[1]) catch { std.Malformed { .. } => 1000u64, std.Overflow { .. } => 1000u64 }
+    let prefix = args[2].clone()
+    emit("{\"paso\":\"motor\",\"nombre\":\"BloodPDF\",\"version\":\"0.1.0\"}\n")?
+    let t0 = std.perf.now_ns()
+    let data = std.sys.Fs.read(path) catch { e => {
+        emit("{\"paso\":\"abrir\",\"error\":\"cannot read file\"}\n")?
+        return 1u8
+    } }
+    let doc = pdf.parse_doc(data) catch { e => {
+        emit("{\"paso\":\"abrir\",\"error\":\"${json_escape(pdf.format_pdf_error(e))}\"}\n")?
+        return 1u8
+    } }
+    let pages = pdf.collect_pages(data, mut doc) catch { e => {
+        emit("{\"paso\":\"abrir\",\"error\":\"${json_escape(pdf.format_pdf_error(e))}\"}\n")?
+        return 1u8
+    } }
+    let open_s = (std.perf.now_ns() - t0).to_f64() / 1_000_000_000.0
+    emit("{\"paso\":\"abrir\",\"s\":${fmt_fixed(open_s, 6)},\"paginas\":${pages.len()}}\n")?
+    for ai in 3..args.len() {
+        let n = std.num.parse_u64(args[ai]) catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+        if n == 0u64 || n > pages.len() {
+            emit("{\"paso\":\"pagina\",\"n\":$n,\"error\":\"page out of range\"}\n")?
+            continue
+        }
+        let tp0 = std.perf.now_ns()
+        let page = pages[n - 1u64]
+        let geom = page_geometry(data, mut doc, page) catch { e => {
+            emit("{\"paso\":\"pagina\",\"n\":$n,\"error\":\"${json_escape(Error.text(move e))}\"}\n")?
+            continue
+        } }
+        let (pw, ph) = page_pixels(geom, lado)
+        let canvas = Canvas.new(pw, ph)
+        render_page(data, mut doc, page, geom, lado, mut canvas) catch { e => {
+            emit("{\"paso\":\"pagina\",\"n\":$n,\"error\":\"${json_escape(Error.text(move e))}\"}\n")?
+            continue
+        } }
+        let page_s = (std.perf.now_ns() - tp0).to_f64() / 1_000_000_000.0
+        let ppm_path = "${prefix}_p${n}.ppm"
+        let hdr = "P6\n$pw $ph\n255\n"
+        let buf = std.bytes.Bytes.with_capacity(hdr.len() + canvas.rgb.len())
+        buf.push_str(hdr)
+        buf.push_bytes(canvas.rgb)
+        std.sys.Fs.write(ppm_path, buf.into_vec()) catch { e => {
+            emit("{\"paso\":\"pagina\",\"n\":$n,\"error\":\"cannot write ppm\"}\n")?
+            continue
+        } }
+        let wpt = (geom.x1 - geom.x0) * geom.user_unit
+        let hpt = (geom.y1 - geom.y0) * geom.user_unit
+        if geom.rotate == 90i64 || geom.rotate == 270i64 {
+            let tmp = wpt
+            wpt = hpt
+            hpt = tmp
+        }
+        emit("{\"paso\":\"pagina\",\"n\":$n,\"s\":${fmt_fixed(page_s, 6)},\"pt\":[${fmt_fixed(wpt, 3)},${fmt_fixed(hpt, 3)}],\"px\":[$pw,$ph]}\n")?
+    }
+    0u8
+}

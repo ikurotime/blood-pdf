@@ -1,0 +1,451 @@
+/// CCITT Group 3 1-D (T.4) and Group 4 (T.6) fax decoder.
+namespace bloodpdf
+
+@derive(Copy, Eq, Show)
+priv struct CcEntry {
+    pub code: u16,
+    pub len: u8,
+    pub value: u16
+}
+
+const CC_WHITE: [CcEntry; 104] = [
+    CcEntry { code: 53u16, len: 8u8, value: 0u16 },
+    CcEntry { code: 7u16, len: 6u8, value: 1u16 },
+    CcEntry { code: 7u16, len: 4u8, value: 2u16 },
+    CcEntry { code: 8u16, len: 4u8, value: 3u16 },
+    CcEntry { code: 11u16, len: 4u8, value: 4u16 },
+    CcEntry { code: 12u16, len: 4u8, value: 5u16 },
+    CcEntry { code: 14u16, len: 4u8, value: 6u16 },
+    CcEntry { code: 15u16, len: 4u8, value: 7u16 },
+    CcEntry { code: 19u16, len: 5u8, value: 8u16 },
+    CcEntry { code: 20u16, len: 5u8, value: 9u16 },
+    CcEntry { code: 7u16, len: 5u8, value: 10u16 },
+    CcEntry { code: 8u16, len: 5u8, value: 11u16 },
+    CcEntry { code: 8u16, len: 6u8, value: 12u16 },
+    CcEntry { code: 3u16, len: 6u8, value: 13u16 },
+    CcEntry { code: 52u16, len: 6u8, value: 14u16 },
+    CcEntry { code: 53u16, len: 6u8, value: 15u16 },
+    CcEntry { code: 42u16, len: 6u8, value: 16u16 },
+    CcEntry { code: 43u16, len: 6u8, value: 17u16 },
+    CcEntry { code: 39u16, len: 7u8, value: 18u16 },
+    CcEntry { code: 12u16, len: 7u8, value: 19u16 },
+    CcEntry { code: 8u16, len: 7u8, value: 20u16 },
+    CcEntry { code: 23u16, len: 7u8, value: 21u16 },
+    CcEntry { code: 3u16, len: 7u8, value: 22u16 },
+    CcEntry { code: 4u16, len: 7u8, value: 23u16 },
+    CcEntry { code: 40u16, len: 7u8, value: 24u16 },
+    CcEntry { code: 43u16, len: 7u8, value: 25u16 },
+    CcEntry { code: 19u16, len: 7u8, value: 26u16 },
+    CcEntry { code: 36u16, len: 7u8, value: 27u16 },
+    CcEntry { code: 24u16, len: 7u8, value: 28u16 },
+    CcEntry { code: 2u16, len: 8u8, value: 29u16 },
+    CcEntry { code: 3u16, len: 8u8, value: 30u16 },
+    CcEntry { code: 26u16, len: 8u8, value: 31u16 },
+    CcEntry { code: 27u16, len: 8u8, value: 32u16 },
+    CcEntry { code: 18u16, len: 8u8, value: 33u16 },
+    CcEntry { code: 19u16, len: 8u8, value: 34u16 },
+    CcEntry { code: 20u16, len: 8u8, value: 35u16 },
+    CcEntry { code: 21u16, len: 8u8, value: 36u16 },
+    CcEntry { code: 22u16, len: 8u8, value: 37u16 },
+    CcEntry { code: 23u16, len: 8u8, value: 38u16 },
+    CcEntry { code: 40u16, len: 8u8, value: 39u16 },
+    CcEntry { code: 41u16, len: 8u8, value: 40u16 },
+    CcEntry { code: 42u16, len: 8u8, value: 41u16 },
+    CcEntry { code: 43u16, len: 8u8, value: 42u16 },
+    CcEntry { code: 44u16, len: 8u8, value: 43u16 },
+    CcEntry { code: 45u16, len: 8u8, value: 44u16 },
+    CcEntry { code: 4u16, len: 8u8, value: 45u16 },
+    CcEntry { code: 5u16, len: 8u8, value: 46u16 },
+    CcEntry { code: 10u16, len: 8u8, value: 47u16 },
+    CcEntry { code: 11u16, len: 8u8, value: 48u16 },
+    CcEntry { code: 82u16, len: 8u8, value: 49u16 },
+    CcEntry { code: 83u16, len: 8u8, value: 50u16 },
+    CcEntry { code: 84u16, len: 8u8, value: 51u16 },
+    CcEntry { code: 85u16, len: 8u8, value: 52u16 },
+    CcEntry { code: 36u16, len: 8u8, value: 53u16 },
+    CcEntry { code: 37u16, len: 8u8, value: 54u16 },
+    CcEntry { code: 88u16, len: 8u8, value: 55u16 },
+    CcEntry { code: 89u16, len: 8u8, value: 56u16 },
+    CcEntry { code: 90u16, len: 8u8, value: 57u16 },
+    CcEntry { code: 91u16, len: 8u8, value: 58u16 },
+    CcEntry { code: 74u16, len: 8u8, value: 59u16 },
+    CcEntry { code: 75u16, len: 8u8, value: 60u16 },
+    CcEntry { code: 50u16, len: 8u8, value: 61u16 },
+    CcEntry { code: 51u16, len: 8u8, value: 62u16 },
+    CcEntry { code: 52u16, len: 8u8, value: 63u16 },
+    CcEntry { code: 27u16, len: 5u8, value: 64u16 },
+    CcEntry { code: 18u16, len: 5u8, value: 128u16 },
+    CcEntry { code: 23u16, len: 6u8, value: 192u16 },
+    CcEntry { code: 55u16, len: 7u8, value: 256u16 },
+    CcEntry { code: 54u16, len: 8u8, value: 320u16 },
+    CcEntry { code: 55u16, len: 8u8, value: 384u16 },
+    CcEntry { code: 100u16, len: 8u8, value: 448u16 },
+    CcEntry { code: 101u16, len: 8u8, value: 512u16 },
+    CcEntry { code: 104u16, len: 8u8, value: 576u16 },
+    CcEntry { code: 103u16, len: 8u8, value: 640u16 },
+    CcEntry { code: 204u16, len: 9u8, value: 704u16 },
+    CcEntry { code: 205u16, len: 9u8, value: 768u16 },
+    CcEntry { code: 210u16, len: 9u8, value: 832u16 },
+    CcEntry { code: 211u16, len: 9u8, value: 896u16 },
+    CcEntry { code: 212u16, len: 9u8, value: 960u16 },
+    CcEntry { code: 213u16, len: 9u8, value: 1024u16 },
+    CcEntry { code: 214u16, len: 9u8, value: 1088u16 },
+    CcEntry { code: 215u16, len: 9u8, value: 1152u16 },
+    CcEntry { code: 216u16, len: 9u8, value: 1216u16 },
+    CcEntry { code: 217u16, len: 9u8, value: 1280u16 },
+    CcEntry { code: 218u16, len: 9u8, value: 1344u16 },
+    CcEntry { code: 219u16, len: 9u8, value: 1408u16 },
+    CcEntry { code: 152u16, len: 9u8, value: 1472u16 },
+    CcEntry { code: 153u16, len: 9u8, value: 1536u16 },
+    CcEntry { code: 154u16, len: 9u8, value: 1600u16 },
+    CcEntry { code: 24u16, len: 6u8, value: 1664u16 },
+    CcEntry { code: 155u16, len: 9u8, value: 1728u16 },
+    CcEntry { code: 8u16, len: 11u8, value: 1792u16 },
+    CcEntry { code: 12u16, len: 11u8, value: 1856u16 },
+    CcEntry { code: 13u16, len: 11u8, value: 1920u16 },
+    CcEntry { code: 18u16, len: 12u8, value: 1984u16 },
+    CcEntry { code: 19u16, len: 12u8, value: 2048u16 },
+    CcEntry { code: 20u16, len: 12u8, value: 2112u16 },
+    CcEntry { code: 21u16, len: 12u8, value: 2176u16 },
+    CcEntry { code: 22u16, len: 12u8, value: 2240u16 },
+    CcEntry { code: 23u16, len: 12u8, value: 2304u16 },
+    CcEntry { code: 28u16, len: 12u8, value: 2368u16 },
+    CcEntry { code: 29u16, len: 12u8, value: 2432u16 },
+    CcEntry { code: 30u16, len: 12u8, value: 2496u16 },
+    CcEntry { code: 31u16, len: 12u8, value: 2560u16 }
+]
+
+const CC_BLACK: [CcEntry; 104] = [
+    CcEntry { code: 55u16, len: 10u8, value: 0u16 },
+    CcEntry { code: 2u16, len: 3u8, value: 1u16 },
+    CcEntry { code: 3u16, len: 2u8, value: 2u16 },
+    CcEntry { code: 2u16, len: 2u8, value: 3u16 },
+    CcEntry { code: 3u16, len: 3u8, value: 4u16 },
+    CcEntry { code: 3u16, len: 4u8, value: 5u16 },
+    CcEntry { code: 2u16, len: 4u8, value: 6u16 },
+    CcEntry { code: 3u16, len: 5u8, value: 7u16 },
+    CcEntry { code: 5u16, len: 6u8, value: 8u16 },
+    CcEntry { code: 4u16, len: 6u8, value: 9u16 },
+    CcEntry { code: 4u16, len: 7u8, value: 10u16 },
+    CcEntry { code: 5u16, len: 7u8, value: 11u16 },
+    CcEntry { code: 7u16, len: 7u8, value: 12u16 },
+    CcEntry { code: 4u16, len: 8u8, value: 13u16 },
+    CcEntry { code: 7u16, len: 8u8, value: 14u16 },
+    CcEntry { code: 24u16, len: 9u8, value: 15u16 },
+    CcEntry { code: 23u16, len: 10u8, value: 16u16 },
+    CcEntry { code: 24u16, len: 10u8, value: 17u16 },
+    CcEntry { code: 8u16, len: 10u8, value: 18u16 },
+    CcEntry { code: 103u16, len: 11u8, value: 19u16 },
+    CcEntry { code: 104u16, len: 11u8, value: 20u16 },
+    CcEntry { code: 108u16, len: 11u8, value: 21u16 },
+    CcEntry { code: 55u16, len: 11u8, value: 22u16 },
+    CcEntry { code: 40u16, len: 11u8, value: 23u16 },
+    CcEntry { code: 23u16, len: 11u8, value: 24u16 },
+    CcEntry { code: 24u16, len: 11u8, value: 25u16 },
+    CcEntry { code: 202u16, len: 12u8, value: 26u16 },
+    CcEntry { code: 203u16, len: 12u8, value: 27u16 },
+    CcEntry { code: 204u16, len: 12u8, value: 28u16 },
+    CcEntry { code: 205u16, len: 12u8, value: 29u16 },
+    CcEntry { code: 104u16, len: 12u8, value: 30u16 },
+    CcEntry { code: 105u16, len: 12u8, value: 31u16 },
+    CcEntry { code: 106u16, len: 12u8, value: 32u16 },
+    CcEntry { code: 107u16, len: 12u8, value: 33u16 },
+    CcEntry { code: 210u16, len: 12u8, value: 34u16 },
+    CcEntry { code: 211u16, len: 12u8, value: 35u16 },
+    CcEntry { code: 212u16, len: 12u8, value: 36u16 },
+    CcEntry { code: 213u16, len: 12u8, value: 37u16 },
+    CcEntry { code: 214u16, len: 12u8, value: 38u16 },
+    CcEntry { code: 215u16, len: 12u8, value: 39u16 },
+    CcEntry { code: 108u16, len: 12u8, value: 40u16 },
+    CcEntry { code: 109u16, len: 12u8, value: 41u16 },
+    CcEntry { code: 218u16, len: 12u8, value: 42u16 },
+    CcEntry { code: 219u16, len: 12u8, value: 43u16 },
+    CcEntry { code: 84u16, len: 12u8, value: 44u16 },
+    CcEntry { code: 85u16, len: 12u8, value: 45u16 },
+    CcEntry { code: 86u16, len: 12u8, value: 46u16 },
+    CcEntry { code: 87u16, len: 12u8, value: 47u16 },
+    CcEntry { code: 100u16, len: 12u8, value: 48u16 },
+    CcEntry { code: 101u16, len: 12u8, value: 49u16 },
+    CcEntry { code: 82u16, len: 12u8, value: 50u16 },
+    CcEntry { code: 83u16, len: 12u8, value: 51u16 },
+    CcEntry { code: 36u16, len: 12u8, value: 52u16 },
+    CcEntry { code: 55u16, len: 12u8, value: 53u16 },
+    CcEntry { code: 56u16, len: 12u8, value: 54u16 },
+    CcEntry { code: 39u16, len: 12u8, value: 55u16 },
+    CcEntry { code: 40u16, len: 12u8, value: 56u16 },
+    CcEntry { code: 88u16, len: 12u8, value: 57u16 },
+    CcEntry { code: 89u16, len: 12u8, value: 58u16 },
+    CcEntry { code: 43u16, len: 12u8, value: 59u16 },
+    CcEntry { code: 44u16, len: 12u8, value: 60u16 },
+    CcEntry { code: 90u16, len: 12u8, value: 61u16 },
+    CcEntry { code: 102u16, len: 12u8, value: 62u16 },
+    CcEntry { code: 103u16, len: 12u8, value: 63u16 },
+    CcEntry { code: 15u16, len: 10u8, value: 64u16 },
+    CcEntry { code: 200u16, len: 12u8, value: 128u16 },
+    CcEntry { code: 201u16, len: 12u8, value: 192u16 },
+    CcEntry { code: 91u16, len: 12u8, value: 256u16 },
+    CcEntry { code: 51u16, len: 12u8, value: 320u16 },
+    CcEntry { code: 52u16, len: 12u8, value: 384u16 },
+    CcEntry { code: 53u16, len: 12u8, value: 448u16 },
+    CcEntry { code: 108u16, len: 13u8, value: 512u16 },
+    CcEntry { code: 109u16, len: 13u8, value: 576u16 },
+    CcEntry { code: 74u16, len: 13u8, value: 640u16 },
+    CcEntry { code: 75u16, len: 13u8, value: 704u16 },
+    CcEntry { code: 76u16, len: 13u8, value: 768u16 },
+    CcEntry { code: 77u16, len: 13u8, value: 832u16 },
+    CcEntry { code: 114u16, len: 13u8, value: 896u16 },
+    CcEntry { code: 115u16, len: 13u8, value: 960u16 },
+    CcEntry { code: 116u16, len: 13u8, value: 1024u16 },
+    CcEntry { code: 117u16, len: 13u8, value: 1088u16 },
+    CcEntry { code: 118u16, len: 13u8, value: 1152u16 },
+    CcEntry { code: 119u16, len: 13u8, value: 1216u16 },
+    CcEntry { code: 82u16, len: 13u8, value: 1280u16 },
+    CcEntry { code: 83u16, len: 13u8, value: 1344u16 },
+    CcEntry { code: 84u16, len: 13u8, value: 1408u16 },
+    CcEntry { code: 85u16, len: 13u8, value: 1472u16 },
+    CcEntry { code: 90u16, len: 13u8, value: 1536u16 },
+    CcEntry { code: 91u16, len: 13u8, value: 1600u16 },
+    CcEntry { code: 100u16, len: 13u8, value: 1664u16 },
+    CcEntry { code: 101u16, len: 13u8, value: 1728u16 },
+    CcEntry { code: 8u16, len: 11u8, value: 1792u16 },
+    CcEntry { code: 12u16, len: 11u8, value: 1856u16 },
+    CcEntry { code: 13u16, len: 11u8, value: 1920u16 },
+    CcEntry { code: 18u16, len: 12u8, value: 1984u16 },
+    CcEntry { code: 19u16, len: 12u8, value: 2048u16 },
+    CcEntry { code: 20u16, len: 12u8, value: 2112u16 },
+    CcEntry { code: 21u16, len: 12u8, value: 2176u16 },
+    CcEntry { code: 22u16, len: 12u8, value: 2240u16 },
+    CcEntry { code: 23u16, len: 12u8, value: 2304u16 },
+    CcEntry { code: 28u16, len: 12u8, value: 2368u16 },
+    CcEntry { code: 29u16, len: 12u8, value: 2432u16 },
+    CcEntry { code: 30u16, len: 12u8, value: 2496u16 },
+    CcEntry { code: 31u16, len: 12u8, value: 2560u16 }
+]
+
+
+struct CcBits {
+    data: Vec<u8>,
+    pos: u64,
+    nbits: u64
+}
+
+fn cc_peek(b: CcBits, n: u64) -> u32 {
+    let v: u32 = 0u32
+    for i in 0..n {
+        let q = b.pos + i
+        let bit: u32 = if q < b.nbits { ((b.data[q / 8u64].to_u32() >> (7u64 - (q % 8u64)).to_u32()) & 1u32) } else { 0u32 }
+        v = (v << 1u32) | bit
+    }
+    v
+}
+
+fn cc_run(mut b: CcBits, entries: [CcEntry]) -> i64 {
+    let total: i64 = 0i64
+    for _ in 0..64u64 {
+        let found = false
+        for i in 0..entries.len() {
+            let e = entries[i]
+            let l = e.len.to_u64()
+            if b.pos + l <= b.nbits && cc_peek(b, l) == e.code.to_u32() {
+                b.pos += l
+                total += e.value.to_i64()
+                found = true
+                if e.value < 64u16 {
+                    return total
+                }
+                break
+            }
+        }
+        if !found { return -1i64 }
+    }
+    -1i64
+}
+
+fn cc_mode(mut b: CcBits) -> i64 {
+    // returns: 0..3 vertical delta (-3..3 encoded as 100+delta? use explicit codes), 10 pass, 11 horiz, 12 eof, -1 error
+    let table: [CcEntry; 10] = [
+        CcEntry { code: 1u16, len: 1u8, value: 100u16 },
+        CcEntry { code: 3u16, len: 3u8, value: 101u16 },
+        CcEntry { code: 2u16, len: 3u8, value: 99u16 },
+        CcEntry { code: 1u16, len: 3u8, value: 111u16 },
+        CcEntry { code: 1u16, len: 4u8, value: 110u16 },
+        CcEntry { code: 3u16, len: 6u8, value: 102u16 },
+        CcEntry { code: 2u16, len: 6u8, value: 98u16 },
+        CcEntry { code: 3u16, len: 7u8, value: 103u16 },
+        CcEntry { code: 2u16, len: 7u8, value: 97u16 },
+        CcEntry { code: 1u16, len: 12u8, value: 112u16 }
+    ];
+    for i in 0..10u64 {
+        let e = table[i]
+        let l = e.len.to_u64()
+        if b.pos + l <= b.nbits && cc_peek(b, l) == e.code.to_u32() {
+            b.pos += l
+            return e.value.to_i64()
+        }
+    }
+    -1i64
+}
+
+fn cc_paint(mut row: Vec<u8>, desde: i64, hasta: i64, columns: u64, black: bool) {
+    let d = if desde < 0i64 { 0u64 } else { desde.to_u64() }
+    let h = if hasta < 0i64 { 0u64 } else if hasta.to_u64() > columns { columns } else { hasta.to_u64() }
+    let x = d
+    while x < h {
+        let bi = x / 8u64
+        let mask: u8 = (0x80u32 >> (x % 8u64).to_u32()).to_u8()
+        if black { row[bi] = row[bi] | mask } else { row[bi] = row[bi] & (255u8 - mask) }
+        x += 1u64
+    }
+}
+
+fn cc_bit_at(row: [u8], x: u64) -> u8 {
+    ((row[x / 8u64].to_u64() >> (7u64 - (x % 8u64))) & 1u64).to_u8()
+}
+
+fn cc_transitions(row: [u8], columns: u64) -> Vec<u64> {
+    let ref: Vec<u64> = Vec.with_capacity(columns / 2u64 + 4u64)
+    let anterior: u8 = 0u8
+    for x in 0..columns {
+        let b = cc_bit_at(row, x)
+        if b != anterior {
+            ref.push(x)
+            anterior = b
+        }
+    }
+    if anterior != 0u8 { ref.push(columns) }
+    ref
+}
+
+fn cc_eol(b: CcBits) -> (bool, u64) {
+    let q = b.pos
+    let ceros: u64 = 0u64
+    while q < b.nbits && ceros <= 4096u64 {
+        let bit = (b.data[q / 8u64].to_u64() >> (7u64 - (q % 8u64))) & 1u64
+        if bit == 1u64 {
+            if ceros >= 11u64 { return (true, q + 1u64) }
+            return (false, b.pos)
+        }
+        ceros += 1u64
+        q += 1u64
+    }
+    (false, b.pos)
+}
+
+fn cc_row_g3(mut b: CcBits, columns: u64, mut row: Vec<u8>) -> bool {
+    let pos: u64 = 0u64
+    let black = false
+    let guard: u64 = 0u64
+    while pos < columns {
+        guard += 1u64
+        if guard > 4u64 * columns + 256u64 { return false }
+        let run = if black { cc_run(mut b, CC_BLACK) } else { cc_run(mut b, CC_WHITE) }
+        if run < 0i64 { return false }
+        let fin = std.num.min<u64>(pos + run.to_u64(), columns)
+        cc_paint(mut row, pos.to_i64(), fin.to_i64(), columns, black)
+        pos = fin
+        black = !black
+    }
+    true
+}
+
+fn cc_row_g4(mut b: CcBits, ref: [u64], columns: u64, mut row: Vec<u8>) -> i64 {
+    // 1 row ok, 0 eof, -1 error
+    let a0: i64 = -1i64
+    let color = false
+    let desde: u64 = 0u64
+    let guard: u64 = 0u64
+    while a0 < columns.to_i64() {
+        guard += 1u64
+        if guard > 4u64 * columns + 256u64 { return -1i64 }
+        while desde < ref.len() && ref[desde].to_i64() <= a0 { desde += 1u64 }
+        let b1 = columns
+        let b2 = columns
+        let i1: i64 = -1i64
+        let i = desde
+        while i < ref.len() {
+            // color of run starting at ref[i]: black if i odd? Reference starts white at x=0; first transition white->black => run after transition is black.
+            let col_black = (i % 2u64) == 0u64
+            if col_black != color {
+                i1 = i.to_i64()
+                b1 = ref[i]
+                break
+            }
+            i += 1u64
+        }
+        if i1 >= 0i64 && i1.to_u64() + 1u64 < ref.len() { b2 = ref[i1.to_u64() + 1u64] }
+        let ini = if a0 < 0i64 { 0u64 } else { a0.to_u64() }
+        let modo = cc_mode(mut b)
+        if modo == 112i64 { return 0i64 }
+        if modo < 0i64 { return -1i64 }
+        if modo == 110i64 {
+            if b2 <= ini { return -1i64 }
+            cc_paint(mut row, ini.to_i64(), b2.to_i64(), columns, color)
+            a0 = b2.to_i64()
+        } else if modo == 111i64 {
+            let r1 = if !color { cc_run(mut b, CC_WHITE) } else { cc_run(mut b, CC_BLACK) }
+            if r1 < 0i64 { return -1i64 }
+            let a1 = std.num.min<u64>(ini + r1.to_u64(), columns)
+            cc_paint(mut row, ini.to_i64(), a1.to_i64(), columns, color)
+            let r2 = if color { cc_run(mut b, CC_WHITE) } else { cc_run(mut b, CC_BLACK) }
+            if r2 < 0i64 { return -1i64 }
+            let a2 = std.num.min<u64>(a1 + r2.to_u64(), columns)
+            cc_paint(mut row, a1.to_i64(), a2.to_i64(), columns, !color)
+            if a2.to_i64() <= a0 { return -1i64 }
+            a0 = a2.to_i64()
+        } else {
+            // vertical: modo 97..103 => delta = modo-100
+            let delta = modo - 100i64
+            let a1 = b1.to_i64() + delta
+            if a1 < ini.to_i64() { a1 = ini.to_i64() }
+            if a1 > columns.to_i64() { a1 = columns.to_i64() }
+            cc_paint(mut row, ini.to_i64(), a1, columns, color)
+            a0 = a1
+            color = !color
+        }
+    }
+    1i64
+}
+
+priv fn ccitt_decode(move raw: Vec<u8>, k: i64, columns: u64, rows: u64, black_is_1: bool, end_of_line: bool, align: bool) -> Vec<u8> fails { Error } {
+    if columns == 0u64 || columns > 1_048_576u64 { fail .Bad { msg: "invalid CCITT columns" } }
+    if k > 0i64 { fail .Bad { msg: "CCITT mixed 2D not supported" } }
+    let fila_bytes = (columns + 7u64) / 8u64
+    let b = CcBits { data: raw, pos: 0u64, nbits: 0u64 }
+    b.nbits = b.data.len() * 8u64
+    let max_rows = if rows > 0u64 { rows } else { 65_536u64 }
+    if max_rows > 200_000u64 { fail .Bad { msg: "too many CCITT rows" } }
+    let out = std.bytes.Bytes.with_capacity(max_rows * fila_bytes)
+    let ref: Vec<u64> = Vec.with_capacity(columns / 2u64 + 4u64)
+    let nref: u64 = 0u64
+    let r: u64 = 0u64
+    while r < max_rows {
+        if b.pos >= b.nbits { break }
+        if k < 0i64 {
+            if cc_peek(b, 12u64) == 1u32 { break }
+        } else {
+            let eols: u64 = 0u64
+            while true {
+                let (ok, np) = cc_eol(b)
+                if ok { b.pos = np; eols += 1u64 } else { break }
+            }
+            if end_of_line && eols >= 6u64 { break }
+        }
+        let row: Vec<u8> = Vec.filled(fila_bytes, 0u8)
+        let estado: i64 = if k < 0i64 {
+            let rr: Vec<u64> = if nref == 0u64 { [] } else { ref.clone() }
+            cc_row_g4(mut b, rr.view_of(), columns, mut row)
+        } else {
+            if cc_row_g3(mut b, columns, mut row) { 1i64 } else { -1i64 }
+        }
+        if estado <= 0i64 { break }
+        if align { b.pos = (b.pos + 7u64) & 0xFFFF_FFFF_FFFF_FFF8u64 }
+        ref = cc_transitions(row.view_of(), columns)
+        nref = ref.len()
+        if !black_is_1 {
+            for i in 0..fila_bytes { row[i] = 255u8 - row[i] }
+        }
+        out.push_bytes(row)
+        r += 1u64
+    }
+    out.into_vec()
+}

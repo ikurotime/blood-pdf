@@ -1,0 +1,327 @@
+/// Standard security handler (empty password) and AES/RC4 decryption for the PDF parser.
+namespace pdf
+
+const SBOX: [u8; 256] = [
+    99u8, 124u8, 119u8, 123u8, 242u8, 107u8, 111u8, 197u8, 48u8, 1u8, 103u8, 43u8, 254u8, 215u8, 171u8, 118u8,
+    202u8, 130u8, 201u8, 125u8, 250u8, 89u8, 71u8, 240u8, 173u8, 212u8, 162u8, 175u8, 156u8, 164u8, 114u8, 192u8,
+    183u8, 253u8, 147u8, 38u8, 54u8, 63u8, 247u8, 204u8, 52u8, 165u8, 229u8, 241u8, 113u8, 216u8, 49u8, 21u8,
+    4u8, 199u8, 35u8, 195u8, 24u8, 150u8, 5u8, 154u8, 7u8, 18u8, 128u8, 226u8, 235u8, 39u8, 178u8, 117u8,
+    9u8, 131u8, 44u8, 26u8, 27u8, 110u8, 90u8, 160u8, 82u8, 59u8, 214u8, 179u8, 41u8, 227u8, 47u8, 132u8,
+    83u8, 209u8, 0u8, 237u8, 32u8, 252u8, 177u8, 91u8, 106u8, 203u8, 190u8, 57u8, 74u8, 76u8, 88u8, 207u8,
+    208u8, 239u8, 170u8, 251u8, 67u8, 77u8, 51u8, 133u8, 69u8, 249u8, 2u8, 127u8, 80u8, 60u8, 159u8, 168u8,
+    81u8, 163u8, 64u8, 143u8, 146u8, 157u8, 56u8, 245u8, 188u8, 182u8, 218u8, 33u8, 16u8, 255u8, 243u8, 210u8,
+    205u8, 12u8, 19u8, 236u8, 95u8, 151u8, 68u8, 23u8, 196u8, 167u8, 126u8, 61u8, 100u8, 93u8, 25u8, 115u8,
+    96u8, 129u8, 79u8, 220u8, 34u8, 42u8, 144u8, 136u8, 70u8, 238u8, 184u8, 20u8, 222u8, 94u8, 11u8, 219u8,
+    224u8, 50u8, 58u8, 10u8, 73u8, 6u8, 36u8, 92u8, 194u8, 211u8, 172u8, 98u8, 145u8, 149u8, 228u8, 121u8,
+    231u8, 200u8, 55u8, 109u8, 141u8, 213u8, 78u8, 169u8, 108u8, 86u8, 244u8, 234u8, 101u8, 122u8, 174u8, 8u8,
+    186u8, 120u8, 37u8, 46u8, 28u8, 166u8, 180u8, 198u8, 232u8, 221u8, 116u8, 31u8, 75u8, 189u8, 139u8, 138u8,
+    112u8, 62u8, 181u8, 102u8, 72u8, 3u8, 246u8, 14u8, 97u8, 53u8, 87u8, 185u8, 134u8, 193u8, 29u8, 158u8,
+    225u8, 248u8, 152u8, 17u8, 105u8, 217u8, 142u8, 148u8, 155u8, 30u8, 135u8, 233u8, 206u8, 85u8, 40u8, 223u8,
+    140u8, 161u8, 137u8, 13u8, 191u8, 230u8, 66u8, 104u8, 65u8, 153u8, 45u8, 15u8, 176u8, 84u8, 187u8, 22u8
+]
+
+const INV_SBOX: [u8; 256] = [
+    82u8, 9u8, 106u8, 213u8, 48u8, 54u8, 165u8, 56u8, 191u8, 64u8, 163u8, 158u8, 129u8, 243u8, 215u8, 251u8,
+    124u8, 227u8, 57u8, 130u8, 155u8, 47u8, 255u8, 135u8, 52u8, 142u8, 67u8, 68u8, 196u8, 222u8, 233u8, 203u8,
+    84u8, 123u8, 148u8, 50u8, 166u8, 194u8, 35u8, 61u8, 238u8, 76u8, 149u8, 11u8, 66u8, 250u8, 195u8, 78u8,
+    8u8, 46u8, 161u8, 102u8, 40u8, 217u8, 36u8, 178u8, 118u8, 91u8, 162u8, 73u8, 109u8, 139u8, 209u8, 37u8,
+    114u8, 248u8, 246u8, 100u8, 134u8, 104u8, 152u8, 22u8, 212u8, 164u8, 92u8, 204u8, 93u8, 101u8, 182u8, 146u8,
+    108u8, 112u8, 72u8, 80u8, 253u8, 237u8, 185u8, 218u8, 94u8, 21u8, 70u8, 87u8, 167u8, 141u8, 157u8, 132u8,
+    144u8, 216u8, 171u8, 0u8, 140u8, 188u8, 211u8, 10u8, 247u8, 228u8, 88u8, 5u8, 184u8, 179u8, 69u8, 6u8,
+    208u8, 44u8, 30u8, 143u8, 202u8, 63u8, 15u8, 2u8, 193u8, 175u8, 189u8, 3u8, 1u8, 19u8, 138u8, 107u8,
+    58u8, 145u8, 17u8, 65u8, 79u8, 103u8, 220u8, 234u8, 151u8, 242u8, 207u8, 206u8, 240u8, 180u8, 230u8, 115u8,
+    150u8, 172u8, 116u8, 34u8, 231u8, 173u8, 53u8, 133u8, 226u8, 249u8, 55u8, 232u8, 28u8, 117u8, 223u8, 110u8,
+    71u8, 241u8, 26u8, 113u8, 29u8, 41u8, 197u8, 137u8, 111u8, 183u8, 98u8, 14u8, 170u8, 24u8, 190u8, 27u8,
+    252u8, 86u8, 62u8, 75u8, 198u8, 210u8, 121u8, 32u8, 154u8, 219u8, 192u8, 254u8, 120u8, 205u8, 90u8, 244u8,
+    31u8, 221u8, 168u8, 51u8, 136u8, 7u8, 199u8, 49u8, 177u8, 18u8, 16u8, 89u8, 39u8, 128u8, 236u8, 95u8,
+    96u8, 81u8, 127u8, 169u8, 25u8, 181u8, 74u8, 13u8, 45u8, 229u8, 122u8, 159u8, 147u8, 201u8, 156u8, 239u8,
+    160u8, 224u8, 59u8, 77u8, 174u8, 42u8, 245u8, 176u8, 200u8, 235u8, 187u8, 60u8, 131u8, 83u8, 153u8, 97u8,
+    23u8, 43u8, 4u8, 126u8, 186u8, 119u8, 214u8, 38u8, 225u8, 105u8, 20u8, 99u8, 85u8, 33u8, 12u8, 125u8
+]
+
+
+const RCON: [u8; 11] = [0u8, 1u8, 2u8, 4u8, 8u8, 16u8, 32u8, 64u8, 128u8, 27u8, 54u8]
+
+fn aes_xtime(x: u8) -> u8 {
+    let v = x.to_u16()
+    let hi = v / 128u16
+    let r = ((v * 2u16) ^ (if hi != 0u16 { 0x1Bu16 } else { 0u16 })) & 0xFFu16
+    r.to_u8()
+}
+
+fn aes_mul9(x: u8) -> u8 { aes_xtime(aes_xtime(aes_xtime(x))) ^ x }
+fn aes_mul11(x: u8) -> u8 { aes_xtime(aes_xtime(aes_xtime(x))) ^ aes_xtime(x) ^ x }
+fn aes_mul13(x: u8) -> u8 { aes_xtime(aes_xtime(aes_xtime(x))) ^ aes_xtime(aes_xtime(x)) ^ x }
+fn aes_mul14(x: u8) -> u8 { aes_xtime(aes_xtime(aes_xtime(x))) ^ aes_xtime(aes_xtime(x)) ^ aes_xtime(x) }
+
+fn aes_sub_word(x: u32) -> u32 {
+    let b0 = SBOX[((x >> 24u32) & 0xFFu32).to_u64()].to_u32()
+    let b1 = SBOX[((x >> 16u32) & 0xFFu32).to_u64()].to_u32()
+    let b2 = SBOX[((x >> 8u32) & 0xFFu32).to_u64()].to_u32()
+    let b3 = SBOX[(x & 0xFFu32).to_u64()].to_u32()
+    (b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3
+}
+
+fn aes_rot_word(x: u32) -> u32 {
+    (x << 8u32) | (x >> 24u32)
+}
+
+fn aes_expand(key: [u8]) -> Vec<u32> {
+    let w: Vec<u32> = Vec.with_capacity(44)
+    for i in 0..4u64 {
+        let b0 = key[i * 4u64].to_u32()
+        let b1 = key[i * 4u64 + 1u64].to_u32()
+        let b2 = key[i * 4u64 + 2u64].to_u32()
+        let b3 = key[i * 4u64 + 3u64].to_u32()
+        w.push((b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3)
+    }
+    for i in 4..44u64 {
+        let temp = w[i - 1u64]
+        if i % 4u64 == 0u64 {
+            temp = aes_sub_word(aes_rot_word(temp)) ^ (RCON[i / 4u64].to_u32() << 24u32)
+        }
+        w.push(w[i - 4u64] ^ temp)
+    }
+    w
+}
+
+fn aes_add_round_key(mut st: [u8; 16], w: [u32], round: u64) {
+    for c in 0..4u64 {
+        let word = w[round * 4u64 + c]
+        for r in 0..4u64 {
+            let sh = (24u64 - 8u64 * r).to_u32()
+            st[c * 4u64 + r] = st[c * 4u64 + r] ^ ((word >> sh) & 0xFFu32).to_u8()
+        }
+    }
+}
+
+fn aes_inv_sub(mut st: [u8; 16]) {
+    for i in 0..16u64 { st[i] = INV_SBOX[st[i].to_u64()] }
+}
+
+fn aes_inv_shift(mut st: [u8; 16]) {
+    let tmp: [u8; 16] = st
+    for c in 0..4u64 {
+        for r in 0..4u64 {
+            let src_c = (c + 4u64 - r) % 4u64
+            st[c * 4u64 + r] = tmp[src_c * 4u64 + r]
+        }
+    }
+}
+
+fn aes_inv_mix(mut st: [u8; 16]) {
+    for c in 0..4u64 {
+        let i = c * 4u64
+        let a0 = st[i]
+        let a1 = st[i + 1u64]
+        let a2 = st[i + 2u64]
+        let a3 = st[i + 3u64]
+        st[i] = aes_mul14(a0) ^ aes_mul11(a1) ^ aes_mul13(a2) ^ aes_mul9(a3)
+        st[i + 1u64] = aes_mul9(a0) ^ aes_mul14(a1) ^ aes_mul11(a2) ^ aes_mul13(a3)
+        st[i + 2u64] = aes_mul13(a0) ^ aes_mul9(a1) ^ aes_mul14(a2) ^ aes_mul11(a3)
+        st[i + 3u64] = aes_mul11(a0) ^ aes_mul13(a1) ^ aes_mul9(a2) ^ aes_mul14(a3)
+    }
+}
+
+fn aes_decrypt_block(key: [u8], input: [u8]) -> Vec<u8> {
+    let w = aes_expand(key)
+    let st: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 { st[i] = input[i] }
+    aes_add_round_key(mut st, w.view_of(), 10u64)
+    let round = 9u64
+    while round >= 1u64 {
+        aes_inv_shift(mut st)
+        aes_inv_sub(mut st)
+        aes_add_round_key(mut st, w.view_of(), round)
+        aes_inv_mix(mut st)
+        round -= 1u64
+    }
+    aes_inv_shift(mut st)
+    aes_inv_sub(mut st)
+    aes_add_round_key(mut st, w.view_of(), 0u64)
+    let out: Vec<u8> = Vec.with_capacity(16)
+    for i in 0..16u64 { out.push(st[i]) }
+    out
+}
+
+fn aes_cbc_decrypt(key: [u8], data: [u8]) -> Vec<u8> {
+    if data.len() < 32u64 || (data.len() - 16u64) % 16u64 != 0u64 { return [] }
+    let out = std.bytes.Bytes.with_capacity(data.len())
+    let prev: Vec<u8> = Vec.filled(16u64, 0u8)
+    let cur: Vec<u8> = Vec.filled(16u64, 0u8)
+    for i in 0..16u64 { prev[i] = data[i] }
+    let off = 16u64
+    while off + 16u64 <= data.len() {
+        for i in 0..16u64 { cur[i] = data[off + i] }
+        let dec = aes_decrypt_block(key, cur.view_of())
+        for i in 0..16u64 { out.push_byte(dec[i] ^ prev[i]) }
+        for i in 0..16u64 { prev[i] = cur[i] }
+        off += 16u64
+    }
+    let res = out.into_vec()
+    if res.len() > 0u64 {
+        let pad = res[res.len() - 1u64].to_u64()
+        if pad >= 1u64 && pad <= 16u64 && pad <= res.len() {
+            let newlen = res.len() - pad
+            res.truncate(newlen)
+        }
+    }
+    res
+}
+
+fn rc4_crypt(key: [u8], data: [u8]) -> Vec<u8> {
+    if key.len() == 0u64 { return data.to_vec() }
+    let s: Vec<u8> = Vec.filled(256u64, 0u8)
+    for i in 0..256u64 { s[i] = i.to_u8() }
+    let j: u64 = 0u64
+    for i in 0..256u64 {
+        j = (j + s[i].to_u64() + key[i % key.len()].to_u64()) % 256u64
+        let tmp = s[i]
+        s[i] = s[j]
+        s[j] = tmp
+    }
+    let out = std.bytes.Bytes.with_capacity(data.len())
+    let a: u64 = 0u64
+    let b: u64 = 0u64
+    for x in data {
+        a = (a + 1u64) % 256u64
+        b = (b + s[a].to_u64()) % 256u64
+        let tmp = s[a]
+        s[a] = s[b]
+        s[b] = tmp
+        let k = s[(s[a].to_u64() + s[b].to_u64()) % 256u64]
+        out.push_byte(x ^ k)
+    }
+    out.into_vec()
+}
+
+fn enc_get_bytes(data: [u8], mut doc: Doc, dict: ObjId, key: [u8]) -> Vec<u8> fails { Error } {
+    let .Some(id) = dict_get(data, doc.arena, doc.objstm_pool.view_of(), dict, key) else { return [] }
+    let rid = resolve_obj(data, mut doc, id)?
+    match arena_get(doc.arena, rid) {
+        .Str(sp) => {
+            let b = std.bytes.Bytes.with_capacity(sp.len)
+            push_span(mut b, data, doc.arena.pool.view_of(), doc.objstm_pool.view_of(), sp)
+            b.into_vec()
+        },
+        _ => []
+    }
+}
+
+fn enc_get_f64(data: [u8], mut doc: Doc, dict: ObjId, key: [u8], def: f64) -> f64 fails { Error } {
+    let .Some(id) = dict_get(data, doc.arena, doc.objstm_pool.view_of(), dict, key) else { return def }
+    let rid = resolve_obj(data, mut doc, id)?
+    match arena_get(doc.arena, rid) {
+        .Int(v) => v.to_f64(),
+        _ => def
+    }
+}
+
+pub fn init_encryption(data: [u8], mut doc: Doc) fails { Error } {
+    let .Some((enum_, egen)) = doc.encrypt_ref else { return }
+    let enc_id = get_obj(data, mut doc, enum_)?
+    let dict = match arena_get(doc.arena, enc_id) {
+        .Dict { .. } => enc_id,
+        .Stream { dict, .. } => dict,
+        _ => fail .Unsupported { what: "encrypted PDF dictionary" }
+    }
+    let filter_name = match dict_get(data, doc.arena, doc.objstm_pool.view_of(), dict, "Filter") {
+        .Some(fid) => match arena_get(doc.arena, fid) {
+            .Name(sp) => span_to_str_lossy(data, doc.arena.pool.view_of(), doc.objstm_pool.view_of(), sp),
+            _ => ""
+        },
+        .None => ""
+    }
+    if filter_name != "Standard" { fail .Unsupported { what: "PDF security handler" } }
+    let v = enc_get_f64(data, mut doc, dict, "V", 0.0)?.to_u64()
+    let r = enc_get_f64(data, mut doc, dict, "R", 2.0)?.to_u64()
+    let length = enc_get_f64(data, mut doc, dict, "Length", if r == 2u64 { 40.0 } else { 128.0 })?.to_u64()
+    let p = enc_get_f64(data, mut doc, dict, "P", 0.0)?.to_i64()
+    let o = enc_get_bytes(data, mut doc, dict, "O")?
+    let encrypt_metadata = match dict_get(data, doc.arena, doc.objstm_pool.view_of(), dict, "EncryptMetadata") {
+        .Some(id) => match arena_get(doc.arena, id) { .Bool(b) => b, _ => true },
+        .None => true
+    }
+    // AES?
+    let use_aes = false
+    if v == 4u64 {
+        let cf_name = match dict_get(data, doc.arena, doc.objstm_pool.view_of(), dict, "StmF") {
+            .Some(id) => match arena_get(doc.arena, id) { .Name(sp) => span_to_str_lossy(data, doc.arena.pool.view_of(), doc.objstm_pool.view_of(), sp), _ => "Identity" },
+            .None => "Identity"
+        }
+        if cf_name != "Identity" {
+            if dict_get(data, doc.arena, doc.objstm_pool.view_of(), dict, "CF") is .Some(cfd) {
+                if dict_get(data, doc.arena, doc.objstm_pool.view_of(), cfd, cf_name) is .Some(cf) {
+                    if dict_get(data, doc.arena, doc.objstm_pool.view_of(), cf, "CFM") is .Some(cfm) {
+                        if arena_get(doc.arena, cfm) is .Name(sp) {
+                            let nm = span_to_str_lossy(data, doc.arena.pool.view_of(), doc.objstm_pool.view_of(), sp)
+                            if nm == "AESV2" { use_aes = true }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let nkey = if r == 2u64 { 5u64 } else { length / 8u64 }
+    if nkey < 5u64 || nkey > 16u64 { fail .Unsupported { what: "encryption key length" } }
+    // build padded password (empty)
+    let pad: [u8; 32] = [
+        0x28u8, 0xBFu8, 0x4Eu8, 0x5Eu8, 0x4Eu8, 0x75u8, 0x8Au8, 0x41u8,
+        0x64u8, 0x00u8, 0x4Eu8, 0x56u8, 0xFFu8, 0xFAu8, 0x01u8, 0x08u8,
+        0x2Eu8, 0x2Eu8, 0x00u8, 0xB6u8, 0xD0u8, 0x68u8, 0x3Eu8, 0x80u8,
+        0x2Fu8, 0x0Cu8, 0xA9u8, 0xFEu8, 0x64u8, 0x53u8, 0x69u8, 0x7Au8
+    ]
+    let buf = std.bytes.Bytes.with_capacity(128)
+    buf.push_bytes(pad)
+    if o.len() >= 32u64 { buf.push_bytes(o[0..32u64]) }
+    let pu = p.to_u32()
+    buf.push_byte((pu & 0xFFu32).to_u8())
+    buf.push_byte(((pu >> 8u32) & 0xFFu32).to_u8())
+    buf.push_byte(((pu >> 16u32) & 0xFFu32).to_u8())
+    buf.push_byte(((pu >> 24u32) & 0xFFu32).to_u8())
+    buf.push_bytes(doc.id0)
+    if r >= 4u64 && !encrypt_metadata {
+        buf.push_byte(0xFFu8)
+        buf.push_byte(0xFFu8)
+        buf.push_byte(0xFFu8)
+        buf.push_byte(0xFFu8)
+    }
+    let h0 = std.crypto.md5(buf.view_of())
+    let digest: Vec<u8> = Vec.with_capacity(16)
+    for i in 0..16u64 { digest.push(h0[i]) }
+    if r >= 3u64 {
+        for _ in 0..50u64 {
+            let h = std.crypto.md5(digest[0..nkey])
+            for i in 0..16u64 { digest[i] = h[i] }
+        }
+    }
+    doc.enc_active = true
+    doc.enc_aes = use_aes
+    doc.enc_key = digest[0..nkey].to_vec()
+}
+
+pub fn decrypt_object_bytes(doc: Doc, bytes: [u8], num: u32, gen: u32) -> Vec<u8> {
+    if !doc.enc_active { return bytes.to_vec() }
+    let buf = std.bytes.Bytes.with_capacity(doc.enc_key.len() + 16u64)
+    buf.push_bytes(doc.enc_key)
+    buf.push_byte((num & 0xFFu32).to_u8())
+    buf.push_byte(((num >> 8u32) & 0xFFu32).to_u8())
+    buf.push_byte(((num >> 16u32) & 0xFFu32).to_u8())
+    buf.push_byte((gen & 0xFFu32).to_u8())
+    buf.push_byte(((gen >> 8u32) & 0xFFu32).to_u8())
+    if doc.enc_aes {
+        buf.push_byte('s')
+        buf.push_byte('A')
+        buf.push_byte('l')
+        buf.push_byte('T')
+    }
+    let h = std.crypto.md5(buf.view_of())
+    let klen = std.num.min<u64>(doc.enc_key.len() + 5u64, 16u64)
+    let key: Vec<u8> = Vec.with_capacity(klen)
+    for i in 0..klen { key.push(h[i]) }
+    if doc.enc_aes {
+        aes_cbc_decrypt(key.view_of(), bytes)
+    } else {
+        rc4_crypt(key.view_of(), bytes)
+    }
+}

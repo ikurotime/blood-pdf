@@ -1,0 +1,6 @@
+Package {
+    name: "bloodpdf"
+    version: "0.1.0"
+    entry: "bloodpdf.main"
+    deps: [Dep { name: "image", source: .Blood }]
+}

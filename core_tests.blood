@@ -1,0 +1,75 @@
+namespace bloodpdf
+
+test "util fmt fixed" {
+    assert fmt_fixed(1.2349, 2u64) == "1.23"
+    assert fmt_fixed(-0.5, 1u64) == "-0.5"
+    assert fmt_fixed(1.0, 0u64) == "1"
+    assert clamp01(2.0) == 1.0
+    assert json_escape("a\"b") == "a\\\"b"
+}
+
+test "matrix roundtrip" {
+    let m = Matrix { a: 2.0, b: 0.5, c: -0.25, d: 3.0, e: 10.0, f: -4.0 }
+    let inv = m.inverse()
+    let (x, y) = m.apply(3.0, 7.0)
+    let (rx, ry) = inv.apply(x, y)
+    assert std.f64.abs(rx - 3.0) < 1e-9
+    assert std.f64.abs(ry - 7.0) < 1e-9
+}
+
+test "fill rectangle with clip" {
+    provide { std.tasks.PoolTasks } {
+    let c = Canvas.new(16u64, 16u64)
+    let p = Path.new()
+    p.rect(0.0, 0.0, 16.0, 16.0)
+    fill_path(mut c, p, Matrix.identity(), Color.new(1.0, 0.0, 0.0), 1.0, 0u8, true, [])
+    let i = (8u64 * 16u64 + 8u64) * 3u64
+    assert c.rgb[i] == 255u8
+    assert c.rgb[i + 1u64] == 0u8
+    assert c.rgb[i + 2u64] == 0u8
+    // half-transparent blue over red = purple-ish
+    let p2 = Path.new()
+    p2.rect(0.0, 0.0, 16.0, 16.0)
+    fill_path(mut c, p2, Matrix.identity(), Color.new(0.0, 0.0, 1.0), 0.5, 0u8, true, [])
+    assert c.rgb[i] > 120u8 && c.rgb[i] < 136u8
+    assert c.rgb[i + 2u64] > 120u8 && c.rgb[i + 2u64] < 136u8
+    // clip to left half
+    let pcp = Path.new()
+    pcp.rect(0.0, 0.0, 8.0, 16.0)
+    clip_path(mut c, pcp, Matrix.identity(), true)
+    let p3 = Path.new()
+    p3.rect(0.0, 0.0, 16.0, 16.0)
+    fill_path(mut c, p3, Matrix.identity(), Color.new(0.0, 1.0, 0.0), 1.0, 0u8, true, [])
+    let left = (8u64 * 16u64 + 2u64) * 3u64
+    let right = (8u64 * 16u64 + 12u64) * 3u64
+    assert c.rgb[left + 1u64] == 255u8
+    assert c.rgb[right + 1u64] < 10u8
+    }
+}
+
+test "ccitt g3 one white row" {
+    let enc: Vec<u8> = [0xB0u8]
+    let out = ccitt_decode(enc, 0i64, 4u64, 1u64, false, false, false)?
+    assert out.len() == 1u64
+    assert out[0] == 0xFFu8
+}
+
+test "render a tiny red pdf" {
+    provide { std.tasks.PoolTasks } {
+    let src = "%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << >> /Contents 4 0 R >>\nendobj\n4 0 obj\n<< /Length 26 >>\nstream\n1 0 0 rg 0 0 100 100 re f\nendstream\nendobj\nxref\n0 5\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \n0000000115 00000 n \n0000000219 00000 n \ntrailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n294\n%%EOF\n"
+    let data = std.bytes.of_str(src)
+    let doc = pdf.parse_doc(data)?
+    let pages = pdf.collect_pages(data, mut doc)?
+    assert pages.len() == 1u64
+    let page = pages[0]
+    let geom = page_geometry(data, mut doc, page)?
+    assert geom.x1 == 100.0
+    assert geom.y1 == 100.0
+    let c = Canvas.new(20u64, 20u64)
+    render_page(data, mut doc, page, geom, 20u64, mut c)?
+    let i = (10u64 * 20u64 + 10u64) * 3u64
+    assert c.rgb[i] == 255u8
+    assert c.rgb[i + 1u64] == 0u8
+    assert c.rgb[i + 2u64] == 0u8
+    }
+}

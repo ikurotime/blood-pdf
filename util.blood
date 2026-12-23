@@ -1,0 +1,70 @@
+/// Small text and byte helpers shared by the renderer.
+namespace bloodpdf
+
+pub fn fmt_fixed(x: f64, digits: u64) -> str {
+    let neg = x < 0.0
+    let ax = std.f64.abs(x)
+    let scale: f64 = 1.0
+    for _ in 0..digits {
+        scale *= 10.0
+    }
+    let total = std.f64.floor(ax * scale + 0.5)
+    let n = total.to_u64()
+    let div: u64 = 1
+    for _ in 0..digits {
+        div *= 10
+    }
+    let ip = n / div
+    let fp = n % div
+    let out = if neg { "-" } else { "" }
+    std.text.push_u64(mut out, ip)
+    if digits > 0 {
+        std.text.push_byte(mut out, '.')
+        let d: u64 = div / 10
+        while d > 0 {
+            let digit = (fp / d) % 10
+            std.text.push_byte(mut out, (48u64 + digit).to_u8())
+            d /= 10
+        }
+    }
+    out
+}
+
+@inline(always)
+pub fn clamp01(x: f64) -> f64 {
+    if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x }
+}
+
+@inline(always)
+pub fn to_u8_sat(x: f64) -> u8 {
+    let v = std.f64.floor(x + 0.5)
+    if v <= 0.0 { return 0u8 }
+    if v >= 255.0 { return 255u8 }
+    v.to_u8()
+}
+
+pub fn min_f64(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+pub fn max_f64(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+pub fn json_escape(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' || b == '\\' {
+            std.text.push_byte(mut out, '\\')
+            std.text.push_byte(mut out, b)
+        } else if b < 32u8 {
+            std.text.push_byte(mut out, ' ')
+        } else if b < 128u8 {
+            std.text.push_byte(mut out, b)
+        } else {
+            std.text.push_byte(mut out, '?')
+        }
+    }
+    out
+}
