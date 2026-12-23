@@ -29,20 +29,23 @@ fn run() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks }
         emit("{\"paso\":\"abrir\",\"error\":\"${json_escape(pdf.format_pdf_error(e))}\"}\n")?
         return 1u8
     } }
-    let pages = pdf.collect_pages(data, mut doc) catch { e => {
+    let page_count = pdf.quick_page_count(data, mut doc) catch { e => {
         emit("{\"paso\":\"abrir\",\"error\":\"${json_escape(pdf.format_pdf_error(e))}\"}\n")?
         return 1u8
     } }
     let open_s = (std.perf.now_ns() - t0).to_f64() / 1_000_000_000.0
-    emit("{\"paso\":\"abrir\",\"s\":${fmt_fixed(open_s, 6)},\"paginas\":${pages.len()}}\n")?
+    emit("{\"paso\":\"abrir\",\"s\":${fmt_fixed(open_s, 6)},\"paginas\":$page_count}\n")?
     for ai in 3..args.len() {
         let n = std.num.parse_u64(args[ai]) catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
-        if n == 0u64 || n > pages.len() {
+        if n == 0u64 || n > page_count {
             emit("{\"paso\":\"pagina\",\"n\":$n,\"error\":\"page out of range\"}\n")?
             continue
         }
         let tp0 = std.perf.now_ns()
-        let page = pages[n - 1u64]
+        let page = pdf.page_at(data, mut doc, n - 1u64) catch { e => {
+            emit("{\"paso\":\"pagina\",\"n\":$n,\"error\":\"${json_escape(pdf.format_pdf_error(e))}\"}\n")?
+            continue
+        } }
         let geom = page_geometry(data, mut doc, page) catch { e => {
             emit("{\"paso\":\"pagina\",\"n\":$n,\"error\":\"${json_escape(Error.text(move e))}\"}\n")?
             continue

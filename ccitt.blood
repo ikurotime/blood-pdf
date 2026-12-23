@@ -406,11 +406,25 @@ fn cc_row_g4(mut b: CcBits, ref: [u64], columns: u64, mut row: Vec<u8>) -> i64 {
     1i64
 }
 
-priv fn ccitt_decode(move raw: Vec<u8>, k: i64, columns: u64, rows: u64, black_is_1: bool, end_of_line: bool, align: bool) -> Vec<u8> fails { Error } {
-    if columns == 0u64 || columns > 1_048_576u64 { fail .Bad { msg: "invalid CCITT columns" } }
+
+pub fn ccitt_decode(move raw: Vec<u8>, k: i64, columns: u64, rows: u64, black_is_1: bool, end_of_line: bool, align: bool) -> Vec<u8> fails { Error } {
+    let r = ccitt_decode_bits(move raw, 0u64, k, columns, rows, black_is_1, end_of_line, align)?
+    r.0
+}
+
+pub fn ccitt_decode_bits(move raw: Vec<u8>, start_bit: u64, k: i64, columns: u64, rows: u64, black_is_1: bool, end_of_line: bool, align: bool) -> (Vec<u8>, u64) fails { Error } {
+    ccitt_decode_bits_lim(move raw, start_bit, k, columns, rows, black_is_1, end_of_line, align, 1_048_576u64)?
+}
+
+pub fn ccitt_decode_bits_big(move raw: Vec<u8>, start_bit: u64, k: i64, columns: u64, rows: u64, black_is_1: bool, end_of_line: bool, align: bool) -> (Vec<u8>, u64) fails { Error } {
+    ccitt_decode_bits_lim(move raw, start_bit, k, columns, rows, black_is_1, end_of_line, align, 16_777_216u64)?
+}
+
+fn ccitt_decode_bits_lim(move raw: Vec<u8>, start_bit: u64, k: i64, columns: u64, rows: u64, black_is_1: bool, end_of_line: bool, align: bool, max_columns: u64) -> (Vec<u8>, u64) fails { Error } {
+    if columns == 0u64 || columns > max_columns { fail .Bad { msg: "invalid CCITT columns" } }
     if k > 0i64 { fail .Bad { msg: "CCITT mixed 2D not supported" } }
     let fila_bytes = (columns + 7u64) / 8u64
-    let b = CcBits { data: raw, pos: 0u64, nbits: 0u64 }
+    let b = CcBits { data: raw, pos: start_bit, nbits: 0u64 }
     b.nbits = b.data.len() * 8u64
     let max_rows = if rows > 0u64 { rows } else { 65_536u64 }
     if max_rows > 200_000u64 { fail .Bad { msg: "too many CCITT rows" } }
@@ -447,5 +461,5 @@ priv fn ccitt_decode(move raw: Vec<u8>, k: i64, columns: u64, rows: u64, black_i
         out.push_bytes(row)
         r += 1u64
     }
-    out.into_vec()
+    (out.into_vec(), b.pos)
 }

@@ -505,6 +505,23 @@ fn apply_filter(data: [u8], mut doc: pdf.Doc, name: str, parms_opt: Option<pdf.O
         if dec.len() > limit { fail .Bad { msg: "filter limit" } }
         return dec
     }
+    if name == "JBIG2Decode" {
+        let glob: Vec<u8> = []
+        match parms_opt {
+            .Some(pid) => match dget(data, mut doc, pid, "JBIG2Globals")? {
+                .Some(gid) => { glob = decode_stream(data, mut doc, gid, limit)? },
+                .None => {}
+            },
+            .None => {}
+        }
+        match jbig2_decode(glob.view_of(), cur.view_of()) {
+            .Some(out) => {
+                if out.len() > limit { fail .Bad { msg: "filter limit" } }
+                return out
+            },
+            .None => fail .Bad { msg: "JBIG2Decode failed" }
+        }
+    }
     if name == "DCTDecode" || name == "DCT" || name == "JPXDecode" {
         return cur
     }

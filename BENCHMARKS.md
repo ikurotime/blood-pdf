@@ -97,6 +97,31 @@ Resumen de las 16 sesiones de monstruos:
   - **Resultado:** **16/16 monstruos `ok`**, 0 errores, mediana de página **1,19 s**; conformidad
     56/56, estabilidad 37/37 + fuzz 150/150, hostiles 187/187 limpios.
 
+- **Pase 6:** imágenes Flate gigantes en streaming con predictor PNG/TIFF fila a fila y búfer de
+  salida reducido; árbol de páginas perezoso con salto por `/Count` (`infinito`); paleta precomputada
+  y evaluador SIMD `f64x4` para mapas iterados; `enigma` a 32 píxeles por bloque (cuatro cadenas
+  `i32x8` y dos `i16x16`); fast paths de polígonos pequeños y clips poligonales; caché de contornos de
+  glifos; tokenizador numérico y de operadores comunes sin doble pasada; métricas AFM de las 14
+  fuentes estándar y modos de fusión ISO 32000 restantes (`Darken`, `Lighten`, `ColorDodge`,
+  `ColorBurn`, `Exclusion`, `SoftLight`, `Hue`, `Saturation`, `Color`).
+
+- **Pase 7:** intérpretes Type1 y CFF/Type2 reales (INDEX/DICT, charset, Encoding, Private/Subrs,
+  FDArray/FDSelect, `hsbw`, curvas, flex y subrutinas), con caché de contornos y soporte en fuentes
+  simples y Type0; codificaciones estándar y tablas de glifos. Tests de ambos intérpretes.
+
+- **Pase 8:** decodificador JBIG2 completo en Blood (T.88): aritmética MQ, regiones genéricas y de
+  refinamiento, plantillas, píxeles adaptativos, TPGD, MMR, franjas y operadores de composición,
+  diccionarios de símbolos, regiones de texto con tablas Huffman estándar/propias y refinamiento
+  Huffman, semitonos, colocación de patrones y glifos con las cuatro esquinas/transposición. Verificado
+  contra los 111 flujos de las pruebas de SerenityOS (111/111 idénticos) y corregido el relleno de fila
+  de imágenes de bits en el renderizador.
+
+- **Pase 9:** decodificador JPEG 2000 (JPX/JP2) en Blood: cajas JP2 y codestream, SIZ/COD/QCD/QCC,
+  cuantización escalar, descompresión por paquetes LRCP, árboles de inclusión/zero-bitplanes, MQ
+  tier-1 con BitModel, escaneo de bandas, transformadas inversas 5/3 y 9/7, MCT reversible e
+  irreversible y composición a 8 bits. Validado con PDFs reales de pdf.js (`jpx_subsampling`,
+  `jpx_numcomps`, `jp2k-resetprob`, `perf_codecs_jpx`).
+
 ## 6. Siguientes pasos para el #1
 
 1. **`gigapixel`:** inflado/zlib en streaming o acelerado (GPU/FFI) y reducción por bandas para bajar

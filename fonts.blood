@@ -1,0 +1,1351 @@
+/// Embedded CFF (Type1C/CIDFontType0C) and Type1 font program support.
+namespace bloodpdf
+
+fn fb_u8(d: [u8], i: u64) -> u64 {
+    if i < d.len() { d[i].to_u64() } else { 0u64 }
+}
+
+fn fb_u16(d: [u8], i: u64) -> u64 {
+    fb_u8(d, i) * 256u64 + fb_u8(d, i + 1u64)
+}
+
+fn fb_i16(d: [u8], i: u64) -> i64 {
+    let v = fb_u16(d, i)
+    if v >= 32768u64 { v.to_i64() - 65536i64 } else { v.to_i64() }
+}
+
+fn fb_i32(d: [u8], i: u64) -> i64 {
+    let v = fb_u8(d, i) * 16777216u64 + fb_u8(d, i + 1u64) * 65536u64 + fb_u8(d, i + 2u64) * 256u64 + fb_u8(d, i + 3u64)
+    if v >= 2147483648u64 { v.to_i64() - 4294967296i64 } else { v.to_i64() }
+}
+
+fn fb_slice_str(d: [u8], a: u64, b: u64) -> str {
+    if a >= b || b > d.len() { return "" }
+    std.text.from_utf8_lossy(d[a..b])
+}
+
+pub struct CffFont {
+    pub data: Vec<u8>,
+    pub charstrings: Vec<(u64, u64)>,
+    pub global_subrs: Vec<(u64, u64)>,
+    pub local_subrs: Vec<Vec<(u64, u64)>>,
+    pub fd_select: Vec<u8>,
+    pub charset_names: Vec<str>,
+    pub name_to_gid: Map<str, u64>,
+    pub cid_to_gid: Map<u64, u64>,
+    pub encoding: Map<u64, u64>,
+    pub has_encoding: bool,
+    pub is_cid: bool,
+    pub scale: f64,
+    pub default_width: f64,
+    pub nominal_width: f64,
+}
+
+fn cff_read_index(d: [u8], off: u64) -> (Vec<(u64, u64)>, u64) {
+    let out: Vec<(u64, u64)> = Vec.with_capacity(0)
+    if off + 2u64 > d.len() { return (out, off) }
+    let count = fb_u16(d, off)
+    if count == 0u64 { return (out, off + 2u64) }
+    let off_size = fb_u8(d, off + 2u64)
+    if off_size < 1u64 || off_size > 4u64 { return (out, d.len()) }
+    let offs_pos = off + 3u64
+    let data_pos = offs_pos + (count + 1u64) * off_size
+    if data_pos > d.len() { return (out, d.len()) }
+    let mut_offs: Vec<u64> = Vec.with_capacity(count + 1u64)
+    let p = offs_pos
+    for _ in 0..=count {
+        let mut_v: u64 = 0u64
+        for k in 0..off_size { mut_v = (mut_v << 8u32) | fb_u8(d, p + k) }
+        mut_offs.push(mut_v)
+        p += off_size
+    }
+    for i in 0..count {
+        let a = mut_offs[i]
+        let b = mut_offs[i + 1u64]
+        if a >= 1u64 && b >= a {
+            let sa = data_pos + a - 1u64
+            let sb = data_pos + b - 1u64
+            if sb <= d.len() {
+                out.push((sa, sb))
+                continue
+            }
+        }
+        out.push((0u64, 0u64))
+    }
+    let total = data_pos + mut_offs[count] - 1u64
+    (out, total)
+}
+
+fn cff_real_str(d: [u8], ip: u64, end: u64) -> (f64, u64) {
+    let b = std.bytes.Bytes.with_capacity(16)
+    let p = ip
+    let done = false
+    while p < end && !done {
+        let v = fb_u8(d, p)
+        p += 1u64
+        for sh in 0..2u64 {
+            let n = (v >> (4u64 - sh * 4u64).to_u32()) & 15u64
+            if n <= 9u64 { b.push_byte((48u64 + n).to_u8()) }
+            else if n == 10u64 { b.push_byte('.') }
+            else if n == 11u64 { b.push_byte('E') }
+            else if n == 12u64 { b.push_byte('E'); b.push_byte('-') }
+            else if n == 14u64 { b.push_byte('-') }
+            else if n == 15u64 { done = true; break }
+        }
+    }
+    let txt = b.into_str_lossy()
+    let val = std.num.parse_f64(txt) catch { std.Malformed { .. } => 0.0 }
+    (val, p)
+}
+
+/// Parses a CFF DICT into (operator, operands) entries. Escape operators use op = 0x1200 | second.
+fn cff_dict_parse(d: [u8], start: u64, end: u64) -> Vec<(u16, Vec<f64>)> {
+    let out: Vec<(u16, Vec<f64>)> = Vec.with_capacity(32)
+    let ops: Vec<f64> = Vec.with_capacity(8)
+    let ip = start
+    let lim = std.num.min<u64>(end, d.len())
+    while ip < lim {
+        let b = fb_u8(d, ip)
+        if b >= 32u64 && b <= 246u64 {
+            ops.push(b.to_f64() - 139.0)
+            ip += 1u64
+        } else if b >= 247u64 && b <= 250u64 {
+            let b1 = fb_u8(d, ip + 1u64)
+            ops.push((b - 247u64).to_f64() * 256.0 + b1.to_f64() + 108.0)
+            ip += 2u64
+        } else if b >= 251u64 && b <= 254u64 {
+            let b1 = fb_u8(d, ip + 1u64)
+            ops.push(-((b - 251u64).to_f64() * 256.0 + b1.to_f64() + 108.0))
+            ip += 2u64
+        } else if b == 28u64 {
+            ops.push(fb_i16(d, ip + 1u64).to_f64())
+            ip += 3u64
+        } else if b == 29u64 {
+            ops.push(fb_i32(d, ip + 1u64).to_f64())
+            ip += 5u64
+        } else if b == 30u64 {
+            let (v, np) = cff_real_str(d, ip + 1u64, lim)
+            ops.push(v)
+            ip = np
+        } else if b == 255u64 {
+            ops.push(fb_i32(d, ip + 1u64).to_f64() / 65536.0)
+            ip += 5u64
+        } else if b == 12u64 {
+            let b2 = fb_u8(d, ip + 1u64)
+            let op = (0x1200u64 | b2).to_u16()
+            out.push((op, ops.clone()))
+            ops.clear()
+            ip += 2u64
+        } else {
+            out.push((b.to_u16(), ops.clone()))
+            ops.clear()
+            ip += 1u64
+        }
+    }
+    out
+}
+
+fn cff_dict_find(entries: [(u16, Vec<f64>)], op: u16) -> Option<Vec<f64>> {
+    for e in entries {
+        if e.0 == op { return .Some(e.1.clone()) }
+    }
+    .None
+}
+
+fn cff_sid_str(sid: u64, custom: [str]) -> str {
+    if sid < 391u64 { return cff_std_string(sid) }
+    let idx = sid - 391u64
+    if idx < custom.len() { return custom[idx].clone() }
+    ""
+}
+
+fn cff_parse_charset(d: [u8], off: u64, n_glyphs: u64, is_cid: bool, custom: [str]) -> (Vec<str>, Map<u64, u64>) {
+    let names: Vec<str> = Vec.with_capacity(n_glyphs)
+    let cid_map: Map<u64, u64> = Map.new<u64, u64>()
+    let cids: Vec<u64> = Vec.with_capacity(n_glyphs)
+    if off == 0u64 {
+        for gid in 0..n_glyphs {
+            if is_cid { cids.push(gid) }
+            else { names.push(cff_sid_str(gid, custom)) }
+        }
+    } else if off == 1u64 || off == 2u64 {
+        // Expert charsets: approximate with standard SIDs.
+        for gid in 0..n_glyphs {
+            if is_cid { cids.push(gid) }
+            else { names.push(cff_sid_str(gid, custom)) }
+        }
+    } else {
+        let fmt = fb_u8(d, off)
+        let p = off + 1u64
+        if is_cid { cids.push(0u64) } else { names.push(".notdef") }
+        let mut_gid: u64 = 1u64
+        if fmt == 0u64 {
+            let mut_pp = p
+            while mut_gid < n_glyphs && mut_pp + 1u64 < d.len() {
+                let sid = fb_u16(d, mut_pp)
+                if is_cid { cids.push(sid) } else { names.push(cff_sid_str(sid, custom)) }
+                mut_pp += 2u64
+                mut_gid += 1u64
+            }
+        } else if fmt == 1u64 || fmt == 2u64 {
+            let mut_pp = p
+            while mut_gid < n_glyphs && mut_pp < d.len() {
+                let first = fb_u16(d, mut_pp)
+                mut_pp += 2u64
+                let nleft: u64 = if fmt == 1u64 { let v = fb_u8(d, mut_pp); mut_pp += 1u64; v } else { let v = fb_u16(d, mut_pp); mut_pp += 2u64; v }
+                for k in 0..=nleft {
+                    if mut_gid >= n_glyphs { break }
+                    let sid = first + k
+                    if is_cid { cids.push(sid) } else { names.push(cff_sid_str(sid, custom)) }
+                    mut_gid += 1u64
+                }
+            }
+        }
+        while names.len() < n_glyphs && !is_cid { names.push(".notdef") }
+        while cids.len() < n_glyphs && is_cid { cids.push(0u64) }
+    }
+    if is_cid {
+        for gid in 0..cids.len() { cids_to_map(mut cid_map, gid, cids[gid]) }
+        let _ = names
+        return (names, cid_map)
+    }
+    (names, cid_map)
+}
+
+fn cids_to_map(mut m: Map<u64, u64>, gid: u64, cid: u64) {
+    if !m.contains(cid) { m.insert(cid, gid) }
+}
+
+fn cff_parse_encoding(d: [u8], off: u64, n_glyphs: u64) -> Map<u64, u64> {
+    let m: Map<u64, u64> = Map.new<u64, u64>()
+    if off <= 1u64 { return m }
+    let fmt = fb_u8(d, off)
+    let base = fmt & 127u64
+    let mut_gid: u64 = 1u64
+    let p = off + 1u64
+    if base == 0u64 {
+        let ncodes = fb_u8(d, p)
+        let mut_pp = p + 1u64
+        for i in 0..ncodes {
+            let code = fb_u8(d, mut_pp + i)
+            if mut_gid < n_glyphs && !m.contains(code) { m.insert(code, mut_gid) }
+            mut_gid += 1u64
+        }
+    } else if base == 1u64 {
+        let nr = fb_u8(d, p)
+        let mut_pp = p + 1u64
+        for i in 0..nr {
+            let first = fb_u8(d, mut_pp + i * 2u64)
+            let nleft = fb_u8(d, mut_pp + i * 2u64 + 1u64)
+            for k in 0..=nleft {
+                if mut_gid < n_glyphs && !m.contains(first + k) { m.insert(first + k, mut_gid) }
+                mut_gid += 1u64
+            }
+        }
+        if (fmt & 128u64) != 0u64 {
+            let np = p + 1u64 + nr * 2u64
+            let nsup = fb_u8(d, np)
+            for i in 0..nsup {
+                let code = fb_u8(d, np + 1u64 + i)
+                if mut_gid < n_glyphs && !m.contains(code) { m.insert(code, mut_gid) }
+                mut_gid += 1u64
+            }
+        }
+    }
+    m
+}
+
+fn cff_parse_fdselect(d: [u8], off: u64, n_glyphs: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(n_glyphs)
+    for _ in 0..n_glyphs { out.push(0u8) }
+    if off == 0u64 || off >= d.len() { return out }
+    let fmt = fb_u8(d, off)
+    if fmt == 0u64 {
+        for i in 0..n_glyphs {
+            if off + 1u64 + i < d.len() { out[i] = d[off + 1u64 + i] }
+        }
+    } else if fmt == 3u64 {
+        let nr = fb_u16(d, off + 1u64)
+        let p = off + 3u64
+        for i in 0..nr {
+            let first = fb_u16(d, p + i * 3u64)
+            let fd = fb_u8(d, p + i * 3u64 + 2u64).to_u8()
+            let next = fb_u16(d, p + i * 3u64 + 3u64)
+            for g in first..next {
+                if g < n_glyphs { out[g] = fd }
+            }
+        }
+    }
+    out
+}
+
+pub fn parse_cff(move data: Vec<u8>) -> Option<CffFont> {
+    if data.len() < 4u64 { return .None }
+    let major = fb_u8(data, 0u64)
+    if major != 1u64 { return .None }
+    let hdr = std.num.max<u64>(fb_u8(data, 2u64), 4u64)
+    let (names_idx, off1) = cff_read_index(data.view_of(), hdr)
+    let _ = names_idx
+    let (top_idx, off2) = cff_read_index(data.view_of(), off1)
+    if top_idx.len() == 0u64 { return .None }
+    let (str_idx, off3) = cff_read_index(data.view_of(), off2)
+    let custom: Vec<str> = Vec.with_capacity(str_idx.len())
+    for it in str_idx {
+        custom.push(fb_slice_str(data.view_of(), it.0, it.1))
+    }
+    let (gsubr_idx, _off4) = cff_read_index(data.view_of(), off3)
+    let top = cff_dict_parse(data.view_of(), top_idx[0].0, top_idx[0].1)
+    let is_cid = cff_dict_find(top.clone(), 0x121eu16) is .Some(_)
+    let .Some(cs_op) = cff_dict_find(top.clone(), 17u16) else { return .None }
+    if cs_op.len() == 0u64 { return .None }
+    let cs_off = cs_op[0].to_i64()
+    if cs_off < 0i64 { return .None }
+    let (charstrings, _) = cff_read_index(data.view_of(), cs_off.to_u64())
+    if charstrings.len() == 0u64 { return .None }
+    let n_glyphs = charstrings.len()
+    let charset_off: u64 = match cff_dict_find(top.clone(), 15u16) {
+        .Some(v) => if v.len() > 0u64 && v[0] >= 0.0 { v[0].to_u64() } else { 0u64 },
+        .None => 0u64
+    }
+    let (charset_names, cid_map) = cff_parse_charset(data.view_of(), charset_off, n_glyphs, is_cid, custom.view_of())
+    let name_to_gid: Map<str, u64> = Map.new<str, u64>()
+    for gid in 0..charset_names.len() {
+        let nm = charset_names[gid]
+        if nm != "" && !name_to_gid.contains(nm.clone()) { name_to_gid.insert(nm.clone(), gid) }
+    }
+    let enc_off: u64 = match cff_dict_find(top.clone(), 16u16) {
+        .Some(v) => if v.len() > 0u64 && v[0] >= 0.0 { v[0].to_u64() } else { 0u64 },
+        .None => 0u64
+    }
+    let enc_map = cff_parse_encoding(data.view_of(), enc_off, n_glyphs)
+    let has_encoding = enc_off > 1u64
+    let mut_scale: f64 = 1.0
+    match cff_dict_find(top.clone(), 0x1207u16) {
+        .Some(v) => if v.len() >= 1u64 && v[0] > 0.0 { mut_scale = v[0] * 1000.0 },
+        .None => {}
+    }
+    let mut_def_w: f64 = 0.0
+    let mut_nom_w: f64 = 0.0
+    let local_subrs: Vec<Vec<(u64, u64)>> = Vec.with_capacity(1)
+    // Parse top Private DICT if present.
+    let top_priv_subrs: Vec<(u64, u64)> = []
+    if cff_dict_find(top.clone(), 18u16) is .Some(pv) && pv.len() >= 2u64 {
+        let psize = pv[0].to_u64()
+        let poff = pv[1].to_u64()
+        if poff <= data.len() {
+            let pend = std.num.min<u64>(poff + psize, data.len())
+            let pd = cff_dict_parse(data.view_of(), poff, pend)
+            match cff_dict_find(pd, 20u16) { .Some(v) => if v.len() > 0u64 { mut_def_w = v[0] }, .None => {} }
+            match cff_dict_find(pd, 21u16) { .Some(v) => if v.len() > 0u64 { mut_nom_w = v[0] }, .None => {} }
+            match cff_dict_find(pd, 19u16) {
+                .Some(v) => if v.len() > 0u64 {
+                    let so = poff + v[0].to_u64()
+                    let (sr, _) = cff_read_index(data.view_of(), so)
+                    top_priv_subrs = sr
+                },
+                .None => {}
+            }
+        }
+    }
+    let fd_select: Vec<u8> = Vec.with_capacity(n_glyphs)
+    for _ in 0..n_glyphs { fd_select.push(0u8) }
+    if is_cid {
+        match cff_dict_find(top.clone(), 0x1224u16) { // FDArray
+            .Some(fdav) => if fdav.len() > 0u64 {
+                let (fd_items, _) = cff_read_index(data.view_of(), fdav[0].to_u64())
+                for fi in 0..fd_items.len() {
+                    let fd = cff_dict_parse(data.view_of(), fd_items[fi].0, fd_items[fi].1)
+                    let mut_ls: Vec<(u64, u64)> = []
+                    if cff_dict_find(fd, 18u16) is .Some(pv) && pv.len() >= 2u64 {
+                        let psize = pv[0].to_u64()
+                        let poff = pv[1].to_u64()
+                        if poff <= data.len() {
+                            let pend = std.num.min<u64>(poff + psize, data.len())
+                            let pd = cff_dict_parse(data.view_of(), poff, pend)
+                            match cff_dict_find(pd, 19u16) {
+                                .Some(v) => if v.len() > 0u64 {
+                                    let (sr, _) = cff_read_index(data.view_of(), poff + v[0].to_u64())
+                                    mut_ls = sr
+                                },
+                                .None => {}
+                            }
+                        }
+                    }
+                    local_subrs.push(mut_ls)
+                }
+            },
+            .None => {}
+        }
+        if local_subrs.len() == 0u64 { local_subrs.push([]) }
+        match cff_dict_find(top.clone(), 0x1225u16) { // FDSelect
+            .Some(v) => if v.len() > 0u64 { fd_select = cff_parse_fdselect(data.view_of(), v[0].to_u64(), n_glyphs) },
+            .None => {}
+        }
+    } else {
+        local_subrs.push(top_priv_subrs)
+    }
+    let global_subrs = gsubr_idx
+    .Some(CffFont {
+        data: data,
+        charstrings: charstrings,
+        global_subrs: global_subrs,
+        local_subrs: local_subrs,
+        fd_select: fd_select,
+        charset_names: charset_names,
+        name_to_gid: name_to_gid,
+        cid_to_gid: cid_map,
+        encoding: enc_map,
+        has_encoding: has_encoding,
+        is_cid: is_cid,
+        scale: mut_scale,
+        default_width: mut_def_w,
+        nominal_width: mut_nom_w
+    })
+}
+
+// ---------------------------------------------------------------- Type2 charstrings
+
+struct T2State {
+    st: Vec<f64>,
+    tr: [f64; 32],
+    hints: u64,
+    width: f64,
+    width_set: bool,
+    path: Path,
+    cx: f64,
+    cy: f64,
+    open: bool,
+    done: bool,
+    scale: f64,
+}
+
+fn t2_pop(mut s: T2State) -> f64 {
+    let n = s.st.len()
+    if n == 0u64 { return 0.0 }
+    let v = s.st[n - 1u64]
+    s.st.truncate(n - 1u64)
+    v
+}
+
+fn t2_shift(mut s: T2State) -> f64 {
+    let n = s.st.len()
+    if n == 0u64 { return 0.0 }
+    let v = s.st[0]
+    for i in 0..(n - 1u64) { s.st[i] = s.st[i + 1u64] }
+    s.st.truncate(n - 1u64)
+    v
+}
+
+fn t2_move(mut s: T2State, x: f64, y: f64) {
+    if s.open { s.path.close() }
+    s.path.move_to(x * s.scale, y * s.scale)
+    s.cx = x; s.cy = y; s.open = true
+}
+
+fn t2_line(mut s: T2State, x: f64, y: f64) {
+    s.path.line_to(x * s.scale, y * s.scale)
+    s.cx = x; s.cy = y
+}
+
+fn t2_curve(mut s: T2State, c1x: f64, c1y: f64, c2x: f64, c2y: f64, x: f64, y: f64) {
+    s.path.curve_to(c1x * s.scale, c1y * s.scale, c2x * s.scale, c2y * s.scale, x * s.scale, y * s.scale)
+    s.cx = x; s.cy = y
+}
+
+fn t2_subr_bias(n: u64) -> i64 {
+    if n < 1240u64 { 107i64 } else if n < 33900u64 { 1131i64 } else { 32768i64 }
+}
+
+fn t2_parse_stems(mut s: T2State) {
+    let n = s.st.len()
+    if n == 0u64 { return }
+    let has_w = !s.width_set && (n % 2u64) == 1u64
+    let mut_rem = n
+    if has_w {
+        s.width = s.st[0]
+        s.width_set = true
+        mut_rem = n - 1u64
+    }
+    s.hints += mut_rem / 2u64
+    s.st.clear()
+}
+
+fn t2_exec(cff: CffFont, start: u64, end: u64, fd: u64, depth: u64, mut s: T2State) {
+    if depth > 16u64 { return }
+    let d = cff.data.view_of()
+    let lim = std.num.min<u64>(end, d.len())
+    let mut_ip = start
+    while mut_ip < lim && !s.done {
+        let b = fb_u8(d, mut_ip)
+        mut_ip += 1u64
+        if b >= 32u64 && b <= 246u64 {
+            s.st.push(b.to_f64() - 139.0)
+            continue
+        }
+        if b >= 247u64 && b <= 250u64 {
+            let b1 = fb_u8(d, mut_ip); mut_ip += 1u64
+            s.st.push((b - 247u64).to_f64() * 256.0 + b1.to_f64() + 108.0)
+            continue
+        }
+        if b >= 251u64 && b <= 254u64 {
+            let b1 = fb_u8(d, mut_ip); mut_ip += 1u64
+            s.st.push(-((b - 251u64).to_f64() * 256.0 + b1.to_f64() + 108.0))
+            continue
+        }
+        if b == 28u64 {
+            s.st.push(fb_i16(d, mut_ip).to_f64()); mut_ip += 2u64
+            continue
+        }
+        if b == 255u64 {
+            s.st.push(fb_i32(d, mut_ip).to_f64() / 65536.0); mut_ip += 4u64
+            continue
+        }
+        // operators
+        if b == 1u64 || b == 3u64 || b == 18u64 || b == 23u64 {
+            t2_parse_stems(mut s)
+            continue
+        }
+        if b == 19u64 || b == 20u64 {
+            if s.st.len() > 0u64 { t2_parse_stems(mut s) }
+            let skip = (s.hints + 7u64) / 8u64
+            mut_ip += skip
+            continue
+        }
+        if b == 21u64 { // rmoveto
+            let n = s.st.len()
+            if !s.width_set && n > 2u64 { s.width = s.st[0]; s.width_set = true }
+            let dx = if n >= 2u64 { s.st[n - 2u64] } else { 0.0 }
+            let dy = if n >= 1u64 { s.st[n - 1u64] } else { 0.0 }
+            s.st.clear()
+            t2_move(mut s, s.cx + dx, s.cy + dy)
+            continue
+        }
+        if b == 22u64 { // hmoveto
+            let n = s.st.len()
+            if !s.width_set && n > 1u64 { s.width = s.st[0]; s.width_set = true }
+            let dx = if n >= 1u64 { s.st[n - 1u64] } else { 0.0 }
+            s.st.clear()
+            t2_move(mut s, s.cx + dx, s.cy)
+            continue
+        }
+        if b == 4u64 { // vmoveto
+            let n = s.st.len()
+            if !s.width_set && n > 1u64 { s.width = s.st[0]; s.width_set = true }
+            let dy = if n >= 1u64 { s.st[n - 1u64] } else { 0.0 }
+            s.st.clear()
+            t2_move(mut s, s.cx, s.cy + dy)
+            continue
+        }
+        if b == 5u64 { // rlineto
+            while s.st.len() >= 2u64 {
+                let dx = t2_shift(mut s); let dy = t2_shift(mut s)
+                t2_line(mut s, s.cx + dx, s.cy + dy)
+            }
+            s.st.clear()
+            continue
+        }
+        if b == 6u64 || b == 7u64 { // hlineto / vlineto
+            let mut_h = b == 6u64
+            while s.st.len() > 0u64 {
+                let v = t2_shift(mut s)
+                if mut_h { t2_line(mut s, s.cx + v, s.cy) } else { t2_line(mut s, s.cx, s.cy + v) }
+                mut_h = !mut_h
+            }
+            continue
+        }
+        if b == 8u64 { // rrcurveto
+            while s.st.len() >= 6u64 {
+                let dx1 = t2_shift(mut s); let dy1 = t2_shift(mut s)
+                let dx2 = t2_shift(mut s); let dy2 = t2_shift(mut s)
+                let dx3 = t2_shift(mut s); let dy3 = t2_shift(mut s)
+                let c1x = s.cx + dx1; let c1y = s.cy + dy1
+                let c2x = c1x + dx2; let c2y = c1y + dy2
+                t2_curve(mut s, c1x, c1y, c2x, c2y, c2x + dx3, c2y + dy3)
+            }
+            s.st.clear()
+            continue
+        }
+        if b == 24u64 { // rcurveline
+            let n = s.st.len()
+            let curves = if n >= 2u64 { (n - 2u64) / 6u64 } else { 0u64 }
+            for _ in 0..curves {
+                let dx1 = t2_shift(mut s); let dy1 = t2_shift(mut s)
+                let dx2 = t2_shift(mut s); let dy2 = t2_shift(mut s)
+                let dx3 = t2_shift(mut s); let dy3 = t2_shift(mut s)
+                let c1x = s.cx + dx1; let c1y = s.cy + dy1
+                let c2x = c1x + dx2; let c2y = c1y + dy2
+                t2_curve(mut s, c1x, c1y, c2x, c2y, c2x + dx3, c2y + dy3)
+            }
+            if s.st.len() >= 2u64 {
+                let dx = t2_shift(mut s); let dy = t2_shift(mut s)
+                t2_line(mut s, s.cx + dx, s.cy + dy)
+            }
+            s.st.clear()
+            continue
+        }
+        if b == 25u64 { // rlinecurve
+            let n = s.st.len()
+            let lines = if n >= 6u64 { (n - 6u64) / 2u64 } else { 0u64 }
+            for _ in 0..lines {
+                let dx = t2_shift(mut s); let dy = t2_shift(mut s)
+                t2_line(mut s, s.cx + dx, s.cy + dy)
+            }
+            if s.st.len() >= 6u64 {
+                let dx1 = t2_shift(mut s); let dy1 = t2_shift(mut s)
+                let dx2 = t2_shift(mut s); let dy2 = t2_shift(mut s)
+                let dx3 = t2_shift(mut s); let dy3 = t2_shift(mut s)
+                let c1x = s.cx + dx1; let c1y = s.cy + dy1
+                let c2x = c1x + dx2; let c2y = c1y + dy2
+                t2_curve(mut s, c1x, c1y, c2x, c2y, c2x + dx3, c2y + dy3)
+            }
+            s.st.clear()
+            continue
+        }
+        if b == 26u64 { // vvcurveto
+            let mut_dx1: f64 = 0.0
+            if (s.st.len() % 2u64) == 1u64 { mut_dx1 = t2_shift(mut s) }
+            while s.st.len() >= 4u64 {
+                let dya = t2_shift(mut s)
+                let dxb = t2_shift(mut s)
+                let dyb = t2_shift(mut s)
+                let dyc = t2_shift(mut s)
+                let c1x = s.cx + mut_dx1; let c1y = s.cy + dya
+                let c2x = c1x + dxb; let c2y = c1y + dyb
+                t2_curve(mut s, c1x, c1y, c2x, c2y, c2x, c2y + dyc)
+                mut_dx1 = 0.0
+            }
+            s.st.clear()
+            continue
+        }
+        if b == 27u64 { // hhcurveto
+            let mut_dy1: f64 = 0.0
+            if (s.st.len() % 2u64) == 1u64 { mut_dy1 = t2_shift(mut s) }
+            while s.st.len() >= 4u64 {
+                let dxa = t2_shift(mut s)
+                let dxb = t2_shift(mut s)
+                let dyb = t2_shift(mut s)
+                let dxc = t2_shift(mut s)
+                let c1x = s.cx + dxa; let c1y = s.cy + mut_dy1
+                let c2x = c1x + dxb; let c2y = c1y + dyb
+                t2_curve(mut s, c1x, c1y, c2x, c2y, c2x + dxc, c2y)
+                mut_dy1 = 0.0
+            }
+            s.st.clear()
+            continue
+        }
+        if b == 30u64 || b == 31u64 { // vhcurveto / hvcurveto
+            let mut_h = b == 31u64
+            while s.st.len() >= 4u64 {
+                if mut_h {
+                    let dx1 = t2_shift(mut s)
+                    let dx2 = t2_shift(mut s)
+                    let dy2 = t2_shift(mut s)
+                    let dy3 = t2_shift(mut s)
+                    let mut_dx = if s.st.len() == 1u64 { t2_shift(mut s) } else { 0.0 }
+                    let c1x = s.cx + dx1; let c1y = s.cy
+                    let c2x = c1x + dx2; let c2y = c1y + dy2
+                    let ex = c2x + mut_dx
+                    let ey = c2y + dy3
+                    t2_curve(mut s, c1x, c1y, c2x, c2y, ex, ey)
+                } else {
+                    let dy1 = t2_shift(mut s)
+                    let dx2 = t2_shift(mut s)
+                    let dy2 = t2_shift(mut s)
+                    let dx3 = t2_shift(mut s)
+                    let mut_dy = if s.st.len() == 1u64 { t2_shift(mut s) } else { 0.0 }
+                    let c1x = s.cx; let c1y = s.cy + dy1
+                    let c2x = c1x + dx2; let c2y = c1y + dy2
+                    let ex = c2x + dx3
+                    let ey = c2y + mut_dy
+                    t2_curve(mut s, c1x, c1y, c2x, c2y, ex, ey)
+                }
+                mut_h = !mut_h
+            }
+            s.st.clear()
+            continue
+        }
+        if b == 10u64 || b == 29u64 { // callsubr / callgsubr
+            let raw = t2_pop(mut s).to_i64()
+            let sr = if b == 10u64 {
+                if fd < cff.local_subrs.len() { cff.local_subrs[fd].view_of() } else { [] }
+            } else { cff.global_subrs.view_of() }
+            let idx = raw + t2_subr_bias(sr.len())
+            if idx >= 0i64 && idx.to_u64() < sr.len() {
+                let (sa, sb) = sr[idx.to_u64()]
+                t2_exec(cff, sa, sb, fd, depth + 1u64, mut s)
+            }
+            continue
+        }
+        if b == 11u64 { return }
+        if b == 14u64 { // endchar
+            let n = s.st.len()
+            if !s.width_set && (n == 1u64 || n == 5u64) { s.width = s.st[0]; s.width_set = true }
+            s.st.clear()
+            if s.open { s.path.close(); s.open = false }
+            s.done = true
+            return
+        }
+        if b == 12u64 {
+            let b2 = fb_u8(d, mut_ip); mut_ip += 1u64
+            if b2 == 34u64 { // hflex
+                let dx1 = t2_shift(mut s); let dx2 = t2_shift(mut s); let dy2 = t2_shift(mut s)
+                let dx3 = t2_shift(mut s); let dx4 = t2_shift(mut s); let dx5 = t2_shift(mut s); let dx6 = t2_shift(mut s)
+                let c1x = s.cx + dx1; let c1y = s.cy
+                let c2x = c1x + dx2; let c2y = c1y + dy2
+                let c3x = c2x + dx3; let c3y = c2y
+                let c4x = c3x + dx4; let c4y = c3y
+                let c5x = c4x + dx5; let c5y = s.cy
+                let c6x = c5x + dx6; let c6y = c5y
+                t2_curve(mut s, c1x, c1y, c2x, c2y, c3x, c3y)
+                t2_curve(mut s, c4x, c4y, c5x, c5y, c6x, c6y)
+            } else if b2 == 35u64 { // flex
+                let dx1 = t2_shift(mut s); let dy1 = t2_shift(mut s)
+                let dx2 = t2_shift(mut s); let dy2 = t2_shift(mut s)
+                let dx3 = t2_shift(mut s); let dy3 = t2_shift(mut s)
+                let dx4 = t2_shift(mut s); let dy4 = t2_shift(mut s)
+                let dx5 = t2_shift(mut s); let dy5 = t2_shift(mut s)
+                let dx6 = t2_shift(mut s); let dy6 = t2_shift(mut s)
+                let _fd = t2_shift(mut s)
+                let c1x = s.cx + dx1; let c1y = s.cy + dy1
+                let c2x = c1x + dx2; let c2y = c1y + dy2
+                let c3x = c2x + dx3; let c3y = c2y + dy3
+                let c4x = c3x + dx4; let c4y = c3y + dy4
+                let c5x = c4x + dx5; let c5y = c4y + dy5
+                let c6x = c5x + dx6; let c6y = c5y + dy6
+                t2_curve(mut s, c1x, c1y, c2x, c2y, c3x, c3y)
+                t2_curve(mut s, c4x, c4y, c5x, c5y, c6x, c6y)
+            } else if b2 == 36u64 { // hflex1
+                let dx1 = t2_shift(mut s); let dy1 = t2_shift(mut s)
+                let dx2 = t2_shift(mut s); let dy2 = t2_shift(mut s)
+                let dx3 = t2_shift(mut s); let dx4 = t2_shift(mut s)
+                let dx5 = t2_shift(mut s); let dy5 = t2_shift(mut s); let dx6 = t2_shift(mut s)
+                let c1x = s.cx + dx1; let c1y = s.cy + dy1
+                let c2x = c1x + dx2; let c2y = c1y + dy2
+                let c3x = c2x + dx3; let c3y = c2y
+                let c4x = c3x + dx4; let c4y = c3y
+                let c5x = c4x + dx5; let c5y = c4y + dy5
+                let c6x = c5x + dx6; let c6y = s.cy
+                t2_curve(mut s, c1x, c1y, c2x, c2y, c3x, c3y)
+                t2_curve(mut s, c4x, c4y, c5x, c5y, c6x, c6y)
+            } else if b2 == 37u64 { // flex1
+                let startx = s.cx; let starty = s.cy
+                let dx1 = t2_shift(mut s); let dy1 = t2_shift(mut s)
+                let dx2 = t2_shift(mut s); let dy2 = t2_shift(mut s)
+                let dx3 = t2_shift(mut s); let dy3 = t2_shift(mut s)
+                let dx4 = t2_shift(mut s); let dy4 = t2_shift(mut s)
+                let dx5 = t2_shift(mut s); let dy5 = t2_shift(mut s)
+                let dlast = t2_shift(mut s)
+                let c1x = startx + dx1; let c1y = starty + dy1
+                let c2x = c1x + dx2; let c2y = c1y + dy2
+                let c3x = c2x + dx3; let c3y = c2y + dy3
+                let c4x = c3x + dx4; let c4y = c3y + dy4
+                let c5x = c4x + dx5; let c5y = c4y + dy5
+                let c6x: f64 = 0.0; let c6y: f64 = 0.0
+                if std.f64.abs(c5x - startx) > std.f64.abs(c5y - starty) {
+                    c6x = c5x + dlast; c6y = starty
+                } else {
+                    c6x = startx; c6y = c5y + dlast
+                }
+                t2_curve(mut s, c1x, c1y, c2x, c2y, c3x, c3y)
+                t2_curve(mut s, c4x, c4y, c5x, c5y, c6x, c6y)
+            } else if b2 == 3u64 || b2 == 4u64 || b2 == 5u64 || b2 == 9u64 || b2 == 10u64 || b2 == 11u64 || b2 == 12u64 || b2 == 14u64 || b2 == 15u64 || b2 == 18u64 || b2 == 20u64 || b2 == 21u64 || b2 == 22u64 || b2 == 23u64 || b2 == 24u64 || b2 == 26u64 || b2 == 27u64 || b2 == 28u64 || b2 == 29u64 || b2 == 30u64 {
+                if b2 == 3u64 || b2 == 4u64 {
+                    let a = t2_pop(mut s); let c = t2_pop(mut s)
+                    let av = if b2 == 3u64 { a != 0.0 && c != 0.0 } else { a != 0.0 || c != 0.0 }
+                    s.st.push(if av { 1.0 } else { 0.0 })
+                } else if b2 == 5u64 {
+                    let a = t2_pop(mut s)
+                    s.st.push(if a != 0.0 { 0.0 } else { 1.0 })
+                } else if b2 == 9u64 {
+                    let a = t2_pop(mut s)
+                    s.st.push(std.f64.abs(a))
+                } else if b2 == 10u64 || b2 == 11u64 || b2 == 12u64 || b2 == 15u64 {
+                    let a = t2_pop(mut s); let c = t2_pop(mut s)
+                    if b2 == 10u64 { s.st.push(a + c) }
+                    else if b2 == 11u64 { s.st.push(c - a) }
+                    else if b2 == 12u64 { s.st.push(if a == 0.0 { 0.0 } else { c / a }) }
+                    else { s.st.push(if a == c { 1.0 } else { 0.0 }) }
+                } else if b2 == 14u64 {
+                    let a = t2_pop(mut s); s.st.push(-a)
+                } else if b2 == 18u64 {
+                    let _a = t2_pop(mut s)
+                } else if b2 == 20u64 {
+                    let idx = t2_pop(mut s).to_i64(); let v = t2_pop(mut s)
+                    if idx >= 0i64 && idx < 32i64 { s.tr[idx.to_u64()] = v }
+                } else if b2 == 21u64 {
+                    let idx = t2_pop(mut s).to_i64()
+                    let v = if idx >= 0i64 && idx < 32i64 { s.tr[idx.to_u64()] } else { 0.0 }
+                    s.st.push(v)
+                } else if b2 == 22u64 {
+                    let v2 = t2_pop(mut s); let v1 = t2_pop(mut s)
+                    let s2 = t2_pop(mut s); let s1 = t2_pop(mut s)
+                    s.st.push(if v1 <= v2 { s1 } else { s2 })
+                } else if b2 == 23u64 {
+                    s.st.push(0.5)
+                } else if b2 == 24u64 {
+                    let a = t2_pop(mut s); let c = t2_pop(mut s); s.st.push(a * c)
+                } else if b2 == 26u64 {
+                    let a = t2_pop(mut s)
+                    s.st.push(if a <= 0.0 { 0.0 } else { std.f64.sqrt(a) })
+                } else if b2 == 27u64 {
+                    let a = t2_pop(mut s); s.st.push(a); s.st.push(a)
+                } else if b2 == 28u64 {
+                    let a = t2_pop(mut s); let c = t2_pop(mut s); s.st.push(a); s.st.push(c)
+                } else if b2 == 29u64 {
+                    let idx = t2_pop(mut s).to_i64()
+                    let n = s.st.len()
+                    if n > 0u64 {
+                        let ii = if idx < 0i64 { 0u64 } else if idx.to_u64() >= n { n - 1u64 } else { idx.to_u64() }
+                        s.st.push(s.st[n - 1u64 - ii])
+                    } else { s.st.push(0.0) }
+                } else if b2 == 30u64 {
+                    let j = t2_pop(mut s).to_i64()
+                    let nraw = t2_pop(mut s).to_i64()
+                    let n = if nraw < 0i64 { 0u64 } else if nraw.to_u64() > s.st.len() { s.st.len() } else { nraw.to_u64() }
+                    if n > 1u64 {
+                        let ns = n.to_i64()
+                        let shift = ((j % ns) + ns) % ns
+                        let base = s.st.len() - n
+                        let vals: Vec<f64> = Vec.with_capacity(n)
+                        for i in 0..n { vals.push(s.st[base + i]) }
+                        s.st.truncate(base)
+                        let off = (n - shift.to_u64()) % n
+                        for i in 0..n { s.st.push(vals[(i + off) % n]) }
+                    }
+                }
+            }
+            s.st.clear()
+            continue
+        }
+        // Unknown operator: clear stack to stay robust.
+        s.st.clear()
+    }
+}
+
+pub fn cff_glyph_path(cff: CffFont, gid: u64, mut width_out: Vec<f64>) -> Path {
+    let st: Vec<f64> = Vec.with_capacity(48)
+    let tr: [f64; 32] = [0.0; 32]
+    let s = T2State {
+        st: st, tr: tr, hints: 0u64, width: 0.0, width_set: false,
+        path: Path.new(), cx: 0.0, cy: 0.0, open: false, done: false, scale: cff.scale
+    }
+    if gid >= cff.charstrings.len() { return Path.new() }
+    let fd: u64 = if gid < cff.fd_select.len() { cff.fd_select[gid].to_u64() } else { 0u64 }
+    let (sa, sb) = cff.charstrings[gid]
+    t2_exec(cff, sa, sb, fd, 0u64, mut s)
+    if s.open { s.path.close() }
+    let w = if s.width_set { s.width } else { cff.default_width + cff.nominal_width }
+    width_out.push(w)
+    s.path
+}
+
+// ---------------------------------------------------------------- Type1 fonts
+
+pub struct Type1Font {
+    pub glyphs: Map<str, Vec<u8>>,
+    pub subrs: Vec<Vec<u8>>,
+    pub scale: f64,
+}
+
+fn t1_find_sub(d: [u8], needle: [u8], from: u64) -> Option<u64> {
+    let n = d.len()
+    let m = needle.len()
+    if m == 0u64 || n < m || from > n - m { return .None }
+    let i = from
+    while i + m <= n {
+        let mut_ok = true
+        for k in 0..m { if d[i + k] != needle[k] { mut_ok = false; break } }
+        if mut_ok { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+fn t1_hex_val(b: u8) -> i32 {
+    if b >= '0' && b <= '9' { return (b - '0').to_i32() }
+    if b >= 'a' && b <= 'f' { return (b - 'a').to_i32() + 10i32 }
+    if b >= 'A' && b <= 'F' { return (b - 'A').to_i32() + 10i32 }
+    -1i32
+}
+
+fn t1_skip_sep(d: [u8], p0: u64) -> u64 {
+    if p0 >= d.len() { return p0 }
+    let b = d[p0]
+    if b == 13u8 {
+        let p = p0 + 1u64
+        if p < d.len() && d[p] == 10u8 { p += 1u64 }
+        return p
+    }
+    if b == 10u8 || b == 32u8 || b == 9u8 { return p0 + 1u64 }
+    p0
+}
+
+fn t1_skip_ws(d: [u8], p0: u64) -> u64 {
+    let p = p0
+    while p < d.len() {
+        let b = d[p]
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8 { p += 1u64 }
+        else if b == '%' {
+            while p < d.len() && d[p] != '\n' && d[p] != '\r' { p += 1u64 }
+        } else { break }
+    }
+    p
+}
+
+fn t1_encode_hex(d: [u8], start: u64, end: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity((end - start) / 2u64 + 1u64)
+    let hi: i32 = -1i32
+    let p = start
+    while p < end {
+        let b = d[p]
+        p += 1u64
+        if b == '>' { break }
+        let v = t1_hex_val(b)
+        if v < 0 { continue }
+        if hi < 0 { hi = v } else {
+            out.push(((hi * 16 + v) & 255).to_u8())
+            hi = -1i32
+        }
+    }
+    if hi >= 0 { out.push(((hi * 16) & 255).to_u8()) }
+    out
+}
+
+fn t1_decrypt(enc: [u8], key0: u32, skip: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(enc.len())
+    let key: u32 = key0
+    let idx: u64 = 0u64
+    for b in enc {
+        let plain = (b.to_u32() ^ (key >> 8u32)) & 255u32
+        out.push(plain.to_u8())
+        key = ((b.to_u32() + key) * 52845u32 + 22719u32) & 65535u32
+        idx += 1u64
+    }
+    if skip >= out.len() { return [] }
+    let res: Vec<u8> = Vec.with_capacity(out.len() - skip)
+    for i in skip..out.len() { res.push(out[i]) }
+    res
+}
+
+fn t1_token(d: [u8], p0: u64) -> (u8, u64, u64, u64) {
+    // kind: 0 eof, 1 name (/...), 2 string(bytes), 3 other token; returns (kind,start,end,next)
+    let p = t1_skip_ws(d, p0)
+    let n = d.len()
+    if p >= n { return (0u8, p, p, p) }
+    let b = d[p]
+    if b == '/' {
+        let s = p + 1u64
+        let e = s
+        while e < n && !std.bytes.is_space(d[e]) && d[e] != '/' && d[e] != '(' && d[e] != ')' && d[e] != '<' && d[e] != '>' && d[e] != '[' && d[e] != ']' && d[e] != '{' && d[e] != '}' { e += 1u64 }
+        return (1u8, s, e, e)
+    }
+    if b == '(' {
+        let s = p + 1u64
+        let e = s
+        let dep: u64 = 1u64
+        while e < n && dep > 0u64 {
+            if d[e] == '\\' { e += 2u64; continue }
+            if d[e] == '(' { dep += 1u64 }
+            else if d[e] == ')' { dep -= 1u64 }
+            e += 1u64
+        }
+        return (3u8, p, e, e)
+    }
+    if b == '{' || b == '}' || b == '[' || b == ']' || b == '<' || b == '>' {
+        return (3u8, p, p + 1u64, p + 1u64)
+    }
+    let s = p
+    let e = p
+    while e < n && !std.bytes.is_space(d[e]) && d[e] != '/' && d[e] != '(' && d[e] != ')' && d[e] != '<' && d[e] != '>' && d[e] != '[' && d[e] != ']' && d[e] != '{' && d[e] != '}' { e += 1u64 }
+    if e == s { e += 1u64 }
+    (3u8, s, e, e)
+}
+
+fn t1_parse_pfb(raw: [u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    if raw.len() < 6u64 || raw[0] != 0x80u8 || raw[1] != 1u8 { return .None }
+    let clear: Vec<u8> = Vec.with_capacity(raw.len() / 2u64)
+    let enc: Vec<u8> = Vec.with_capacity(raw.len() / 2u64)
+    let p: u64 = 0u64
+    while p + 6u64 <= raw.len() && raw[p] == 0x80u8 {
+        let typ = raw[p + 1u64]
+        let len = raw[p + 2u64].to_u64() + raw[p + 3u64].to_u64() * 256u64 + raw[p + 4u64].to_u64() * 65536u64 + raw[p + 5u64].to_u64() * 16777216u64
+        let s = p + 6u64
+        let e = s + len
+        if e > raw.len() { break }
+        if typ == 1u8 { for i in s..e { clear.push(raw[i]) } }
+        else if typ == 2u8 { for i in s..e { enc.push(raw[i]) } }
+        p = e
+        if typ == 3u8 { break }
+    }
+    if enc.len() == 0u64 { return .None }
+    .Some((clear, enc))
+}
+
+fn t1_parse_pfa(raw: [u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let .Some(pos) = t1_find_sub(raw, b"eexec", 0u64) else { return .None }
+    let mut_ce = pos + 5u64
+    let clear: Vec<u8> = Vec.with_capacity(mut_ce)
+    for i in 0..mut_ce { clear.push(raw[i]) }
+    let s = t1_skip_sep(raw, mut_ce)
+    if s >= raw.len() { return .None }
+    // Decide whether the eexec section is ASCII hex or binary.
+    let mut_hex = 0u64
+    let mut_other = 0u64
+    let lim = std.num.min<u64>(raw.len(), s + 256u64)
+    for i in s..lim {
+        let b = raw[i]
+        if t1_hex_val(b) >= 0 { mut_hex += 1u64 }
+        else if std.bytes.is_space(b) { }
+        else { mut_other += 1u64 }
+    }
+    let enc: Vec<u8> = []
+    if mut_hex > mut_other * 4u64 || (mut_other == 0u64 && mut_hex > 0u64) {
+        enc = t1_encode_hex(raw, s, raw.len())
+    } else {
+        for i in s..raw.len() { enc.push(raw[i]) }
+    }
+    .Some((clear, enc))
+}
+
+fn t1_parse_int_token(tok: [u8]) -> i64 {
+    if tok.len() == 0u64 { return 0i64 }
+    let s = fb_slice_str(tok, 0u64, tok.len())
+    let v = std.num.parse_i64(s) catch { std.Malformed { .. } => 0i64, std.Overflow { .. } => 0i64 }
+    v
+}
+
+pub fn parse_type1(raw: [u8]) -> Option<Type1Font> {
+    let (clear, enc) = if raw.len() >= 2u64 && raw[0] == 0x80u8 {
+        if t1_parse_pfb(raw) is .Some(v) { v } else { return .None }
+    } else {
+        if t1_parse_pfa(raw) is .Some(v) { v } else { return .None }
+    }
+    let mut_len_iv: u64 = 4u64
+    if t1_find_sub(clear.view_of(), b"/lenIV", 0u64) is .Some(lp) {
+        let mut_p = t1_skip_ws(clear.view_of(), lp + 6u64)
+        let (kind, s, e, nx) = t1_token(clear.view_of(), mut_p)
+        let _ = kind
+        if e > s {
+            let v = t1_parse_int_token(clear.view_of()[s..e])
+            if v >= 0i64 { mut_len_iv = v.to_u64() }
+        }
+        mut_p = nx
+        let _ = mut_p
+    }
+    let eexec = t1_decrypt(enc.view_of(), 55665u32, 4u64)
+    if eexec.len() == 0u64 { return .None }
+    let mut_glyphs_enc: Map<str, Vec<u8>> = Map.new<str, Vec<u8>>()
+    let mut_subrs_enc: Map<u64, Vec<u8>> = Map.new<u64, Vec<u8>>()
+    let mut_max_subr: i64 = -1i64
+    let d = eexec.view_of()
+    let n = d.len()
+    let mut_p: u64 = 0u64
+    let in_cs = false
+    let in_subrs = false
+    let mut_name = ""
+    let mut_len: i64 = -1i64
+    let mut_subr_idx: i64 = -1i64
+    let expect_subr_idx = false
+    let expect_subr_len = false
+    while mut_p < n {
+        let (kind, s, e, nx) = t1_token(d, mut_p)
+        mut_p = nx
+        if kind == 0u8 { break }
+        if kind == 1u8 {
+            let nm = fb_slice_str(d, s, e)
+            if nm == "CharStrings" { in_cs = true; in_subrs = false; mut_name = ""; mut_len = -1i64; continue }
+            if nm == "Subrs" { in_subrs = true; in_cs = false; mut_name = ""; mut_len = -1i64; mut_subr_idx = -1i64; continue }
+            if in_cs && !in_subrs { mut_name = nm; mut_len = -1i64; continue }
+            continue
+        }
+        if kind == 2u8 { continue }
+        let tok = fb_slice_str(d, s, e)
+        if tok == "end" {
+            if in_cs && mut_name == "" { in_cs = false }
+            if in_subrs && mut_len < 0i64 && mut_subr_idx < 0i64 { in_subrs = false }
+            continue
+        }
+        if in_cs && !in_subrs {
+            if mut_name != "" && mut_len < 0i64 {
+                let v = t1_parse_int_token(d[s..e])
+                if v >= 0i64 { mut_len = v }
+                continue
+            }
+            if mut_name != "" && mut_len >= 0i64 && (tok == "RD" || tok == "|-" || tok == "-|") {
+                let mut_p2 = t1_skip_sep(d, mut_p)
+                if mut_p2 + mut_len.to_u64() <= n {
+                    let bs: Vec<u8> = Vec.with_capacity(mut_len.to_u64())
+                    for i in 0..mut_len.to_u64() { bs.push(d[mut_p2 + i]) }
+                    mut_glyphs_enc.insert(mut_name.clone(), bs)
+                    mut_p = mut_p2 + mut_len.to_u64()
+                } else { break }
+                mut_name = ""; mut_len = -1i64
+                continue
+            }
+            continue
+        }
+        if in_subrs {
+            if tok == "dup" { expect_subr_idx = true; continue }
+            if expect_subr_idx {
+                let v = t1_parse_int_token(d[s..e])
+                if v >= 0i64 { mut_subr_idx = v; expect_subr_idx = false; expect_subr_len = true }
+                continue
+            }
+            if expect_subr_len && mut_subr_idx >= 0i64 {
+                let v = t1_parse_int_token(d[s..e])
+                if v >= 0i64 { mut_len = v; expect_subr_len = false }
+                continue
+            }
+            if mut_subr_idx >= 0i64 && mut_len >= 0i64 && (tok == "RD" || tok == "|-" || tok == "-|") {
+                let mut_p2 = t1_skip_sep(d, mut_p)
+                if mut_p2 + mut_len.to_u64() <= n {
+                    let bs: Vec<u8> = Vec.with_capacity(mut_len.to_u64())
+                    for i in 0..mut_len.to_u64() { bs.push(d[mut_p2 + i]) }
+                    mut_subrs_enc.insert(mut_subr_idx.to_u64(), bs)
+                    if mut_subr_idx > mut_max_subr { mut_max_subr = mut_subr_idx }
+                    mut_p = mut_p2 + mut_len.to_u64()
+                } else { break }
+                mut_subr_idx = -1i64; mut_len = -1i64
+                continue
+            }
+        }
+    }
+    if mut_glyphs_enc.len() == 0u64 { return .None }
+    let mut_glyphs: Map<str, Vec<u8>> = Map.new<str, Vec<u8>>()
+    let gkeys = mut_glyphs_enc.keys()
+    for k in gkeys {
+        let v = mut_glyphs_enc.lookup(k.clone()) ?? []
+        mut_glyphs.insert(k.clone(), t1_decrypt(v.view_of(), 4330u32, mut_len_iv))
+    }
+    let nsub = if mut_max_subr >= 0i64 { (mut_max_subr + 1i64).to_u64() } else { 0u64 }
+    let mut_subrs: Vec<Vec<u8>> = Vec.with_capacity(nsub)
+    let empty_sub: Vec<u8> = []
+    for _ in 0..nsub { mut_subrs.push(empty_sub.clone()) }
+    let skeys = mut_subrs_enc.keys()
+    for k in skeys {
+        let v = mut_subrs_enc.lookup(k.clone()) ?? []
+        if k < nsub { mut_subrs[k] = t1_decrypt(v.view_of(), 4330u32, mut_len_iv) }
+    }
+    .Some(Type1Font { glyphs: mut_glyphs, subrs: mut_subrs, scale: 1.0 })
+}
+
+struct T1State {
+    st: Vec<f64>,
+    path: Path,
+    cx: f64,
+    cy: f64,
+    open: bool,
+    done: bool,
+    width: f64,
+    width_set: bool,
+    scale: f64,
+}
+
+fn t1_pop(mut s: T1State) -> f64 {
+    let n = s.st.len()
+    if n == 0u64 { return 0.0 }
+    let v = s.st[n - 1u64]
+    s.st.truncate(n - 1u64)
+    v
+}
+
+fn t1_shift(mut s: T1State) -> f64 {
+    let n = s.st.len()
+    if n == 0u64 { return 0.0 }
+    let v = s.st[0]
+    for i in 0..(n - 1u64) { s.st[i] = s.st[i + 1u64] }
+    s.st.truncate(n - 1u64)
+    v
+}
+
+fn t1_ensure_open(mut s: T1State) {
+    if !s.open {
+        s.path.move_to(s.cx * s.scale, s.cy * s.scale)
+        s.open = true
+    }
+}
+
+fn t1_move(mut s: T1State, x: f64, y: f64) {
+    if s.open { s.path.close() }
+    s.path.move_to(x * s.scale, y * s.scale)
+    s.cx = x; s.cy = y; s.open = true
+}
+
+fn t1_line(mut s: T1State, x: f64, y: f64) {
+    t1_ensure_open(mut s)
+    s.path.line_to(x * s.scale, y * s.scale)
+    s.cx = x; s.cy = y
+}
+
+fn t1_curve(mut s: T1State, c1x: f64, c1y: f64, c2x: f64, c2y: f64, x: f64, y: f64) {
+    t1_ensure_open(mut s)
+    s.path.curve_to(c1x * s.scale, c1y * s.scale, c2x * s.scale, c2y * s.scale, x * s.scale, y * s.scale)
+    s.cx = x; s.cy = y
+}
+
+fn t1_exec(t1: Type1Font, code: [u8], depth: u64, mut s: T1State) {
+    if depth > 16u64 { return }
+    let n = code.len()
+    let mut_ip: u64 = 0u64
+    while mut_ip < n && !s.done {
+        let b = code[mut_ip]
+        mut_ip += 1u64
+        if b >= 32u8 && b <= 246u8 {
+            s.st.push(b.to_f64() - 139.0)
+            continue
+        }
+        if b >= 247u8 && b <= 250u8 {
+            let b1 = if mut_ip < n { code[mut_ip].to_f64() } else { 0.0 }; mut_ip += 1u64
+            s.st.push((b.to_f64() - 247.0) * 256.0 + b1 + 108.0)
+            continue
+        }
+        if b >= 251u8 && b <= 254u8 {
+            let b1 = if mut_ip < n { code[mut_ip].to_f64() } else { 0.0 }; mut_ip += 1u64
+            s.st.push(-((b.to_f64() - 251.0) * 256.0 + b1 + 108.0))
+            continue
+        }
+        if b == 255u8 {
+            let v = if mut_ip + 4u64 <= n { fb_i32(code, mut_ip).to_f64() } else { 0.0 }
+            s.st.push(v); mut_ip += 4u64
+            continue
+        }
+        if b == 13u8 { // hsbw
+            let sbx = t1_shift(mut s)
+            let wx = t1_shift(mut s)
+            s.width = wx; s.width_set = true
+            s.cx = sbx; s.cy = 0.0
+            s.st.clear()
+            continue
+        }
+        if b == 21u8 { // rmoveto
+            let dx = t1_shift(mut s); let dy = t1_shift(mut s)
+            s.st.clear()
+            t1_move(mut s, s.cx + dx, s.cy + dy)
+            continue
+        }
+        if b == 22u8 { // hmoveto
+            let dx = t1_shift(mut s)
+            s.st.clear()
+            t1_move(mut s, s.cx + dx, s.cy)
+            continue
+        }
+        if b == 4u8 { // vmoveto
+            let dy = t1_shift(mut s)
+            s.st.clear()
+            t1_move(mut s, s.cx, s.cy + dy)
+            continue
+        }
+        if b == 5u8 { // rlineto
+            while s.st.len() >= 2u64 {
+                let dx = t1_shift(mut s); let dy = t1_shift(mut s)
+                t1_line(mut s, s.cx + dx, s.cy + dy)
+            }
+            s.st.clear(); continue
+        }
+        if b == 6u8 || b == 7u8 {
+            let mut_h = b == 6u8
+            while s.st.len() > 0u64 {
+                let v = t1_shift(mut s)
+                if mut_h { t1_line(mut s, s.cx + v, s.cy) } else { t1_line(mut s, s.cx, s.cy + v) }
+                mut_h = !mut_h
+            }
+            continue
+        }
+        if b == 8u8 { // rrcurveto
+            while s.st.len() >= 6u64 {
+                let dx1 = t1_shift(mut s); let dy1 = t1_shift(mut s)
+                let dx2 = t1_shift(mut s); let dy2 = t1_shift(mut s)
+                let dx3 = t1_shift(mut s); let dy3 = t1_shift(mut s)
+                let c1x = s.cx + dx1; let c1y = s.cy + dy1
+                let c2x = c1x + dx2; let c2y = c1y + dy2
+                t1_curve(mut s, c1x, c1y, c2x, c2y, c2x + dx3, c2y + dy3)
+            }
+            s.st.clear(); continue
+        }
+        if b == 30u8 || b == 31u8 {
+            let mut_h = b == 31u8
+            while s.st.len() >= 4u64 {
+                if mut_h {
+                    let dx1 = t1_shift(mut s); let dx2 = t1_shift(mut s); let dy2 = t1_shift(mut s); let dy3 = t1_shift(mut s)
+                    let mut_dx = if s.st.len() == 1u64 { t1_shift(mut s) } else { 0.0 }
+                    let c1x = s.cx + dx1; let c1y = s.cy
+                    let c2x = c1x + dx2; let c2y = c1y + dy2
+                    t1_curve(mut s, c1x, c1y, c2x, c2y, c2x + mut_dx, c2y + dy3)
+                } else {
+                    let dy1 = t1_shift(mut s); let dx2 = t1_shift(mut s); let dy2 = t1_shift(mut s); let dx3 = t1_shift(mut s)
+                    let mut_dy = if s.st.len() == 1u64 { t1_shift(mut s) } else { 0.0 }
+                    let c1x = s.cx; let c1y = s.cy + dy1
+                    let c2x = c1x + dx2; let c2y = c1y + dy2
+                    t1_curve(mut s, c1x, c1y, c2x, c2y, c2x + dx3, c2y + mut_dy)
+                }
+                mut_h = !mut_h
+            }
+            s.st.clear(); continue
+        }
+        if b == 10u8 { // callsubr
+            let idx = t1_pop(mut s).to_i64()
+            if idx >= 0i64 && idx.to_u64() < t1.subrs.len() {
+                let sub = t1.subrs[idx.to_u64()]
+                t1_exec(t1, sub.view_of(), depth + 1u64, mut s)
+            }
+            continue
+        }
+        if b == 11u8 { return }
+        if b == 14u8 {
+            if s.open { s.path.close(); s.open = false }
+            s.done = true
+            return
+        }
+        if b == 12u8 {
+            let b2 = if mut_ip < n { code[mut_ip] } else { 0u8 }; mut_ip += 1u64
+            if b2 == 7u8 { // sbw
+                let sbx = t1_shift(mut s); let sby = t1_shift(mut s)
+                let wx = t1_shift(mut s); let _wy = t1_shift(mut s)
+                s.width = wx; s.width_set = true
+                s.cx = sbx; s.cy = sby
+                s.st.clear()
+            } else if b2 == 12u8 {
+                let a = t1_shift(mut s); let c = t1_shift(mut s)
+                s.st.push(if c == 0.0 { 0.0 } else { a / c })
+            } else if b2 == 16u8 { // callothersubr
+                let nargs = t1_pop(mut s).to_i64()
+                let other = t1_pop(mut s).to_i64()
+                let _ = other
+                if nargs > 0i64 { for _ in 0..nargs.to_u64() { let _v = t1_pop(mut s) } }
+                // Keep two zero placeholders for common pop sequences.
+                s.st.push(0.0); s.st.push(0.0)
+            } else if b2 == 17u8 { // pop
+                let _v = t1_pop(mut s)
+            } else if b2 == 33u8 { // setcurrentpoint
+                let x = t1_shift(mut s); let y = t1_shift(mut s)
+                s.cx = x; s.cy = y
+                s.st.clear()
+            } else if b2 == 6u8 { // seac: ignore accent composition gracefully
+                s.st.clear()
+            } else {
+                s.st.clear()
+            }
+            continue
+        }
+        // Unknown op: clear stack.
+        s.st.clear()
+    }
+}
+
+pub fn type1_glyph_path(t1: Type1Font, name: str, mut width_out: Vec<f64>) -> Option<Path> {
+    if !t1.glyphs.contains(name.clone()) { return .None }
+    let cs: Vec<u8> = match t1.glyphs.lookup(name.clone()) {
+        .Some(v) => v,
+        .None => return .None
+    }
+    let st: Vec<f64> = Vec.with_capacity(48)
+    let s = T1State {
+        st: st, path: Path.new(), cx: 0.0, cy: 0.0, open: false, done: false,
+        width: 0.0, width_set: false, scale: t1.scale
+    }
+    t1_exec(t1, cs.view_of(), 0u64, mut s)
+    if s.open { s.path.close() }
+    let w = if s.width_set { s.width } else { 0.0 }
+    width_out.push(w)
+    .Some(s.path)
+}

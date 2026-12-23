@@ -467,3 +467,256 @@ priv fn parse_page_endpoint(s: [u8], start: u64, end: u64, total_pages: u64) -> 
     }
     acc
 }
+
+@derive(Copy)
+priv struct PageCursor {
+    priv inh: InheritedAttrs,
+    priv kids_s: u64,
+    priv kids_n: u64,
+    priv next: u64,
+}
+
+/// Resolve only the `target`-th page (0-based) without materializing the whole page list.
+/// Uses declared `/Count` values to skip subtrees, so huge page trees stay fast and small.
+pub fn page_at(data: [u8], mut doc: Doc, target: u64) -> PageInfo fails { Error } {
+    let .Some((root_num, root_gen)) = doc.root_ref else {
+        fail .InvalidTrailer
+    }
+    if !xref_gen_matches(doc, root_num, root_gen) {
+        fail .ObjectNotFound { obj_num: root_num.to_u64() }
+    }
+    let root_id = get_obj(data, mut doc, root_num)?
+    let os = doc.objstm_pool.view_of()
+    let .Some(tid) = dict_get(data, doc.arena, os, root_id, "Type") else {
+        fail .InvalidPageTree { msg: "/Root missing /Type" }
+    }
+    if !obj_is_name(data, doc.arena, os, tid, "Catalog") {
+        fail .InvalidPageTree { msg: "/Root is not a /Catalog" }
+    }
+    let .Some(pages_ref_id) = dict_get(data, doc.arena, os, root_id, "Pages") else {
+        fail .InvalidPageTree { msg: "/Catalog missing /Pages" }
+    }
+    let .Ref { num: pages_num, gen: pages_gen } = arena_get(doc.arena, pages_ref_id) else {
+        fail .InvalidPageTree { msg: "/Pages must be an indirect reference" }
+    }
+    let n_xref = doc.xref.len()
+    let visited: Vec<u8> = Vec.filled(n_xref, 0u8)
+    let root_idx = root_num.to_u64()
+    if root_idx < n_xref { visited[root_idx] = 1 }
+    let init = InheritedAttrs { mediabox: .None, cropbox: .None, resources: .None, rotate: .None }
+
+    // Parse one page-tree node: returns whether it is a leaf, its inherited attributes,
+    // and for internal nodes the /Kids bounds plus optional declared /Count.
+    let stack: Vec<PageCursor> = Vec.with_capacity(32)
+    let remaining = target
+    let node_num = pages_num
+    let node_gen = pages_gen
+    let node_inh = init
+    let first = true
+    while true {
+        let idx = node_num.to_u64()
+        if idx >= visited.len() {
+            fail .ObjectNotFound { obj_num: idx }
+        }
+        if visited[idx] != 0 {
+            fail .CycleDetected { obj_num: idx }
+        }
+        if !xref_gen_matches(doc, node_num, node_gen) {
+            fail .ObjectNotFound { obj_num: idx }
+        }
+        visited[idx] = 1
+        let nid = get_obj(data, mut doc, node_num)?
+        let .Dict { start: ds, len: dl } = arena_get(doc.arena, nid) else {
+            fail .InvalidPageTree { msg: "page tree node is not a dictionary" }
+        }
+        let os = doc.objstm_pool.view_of(); let pool = doc.arena.pool.view_of()
+        let dstart = ds.to_u64(); let dlen = dl.to_u64(); let total_e = doc.arena.entries.len()
+        let type_opt: Option<ObjId> = .None; let own_mb: Option<ObjId> = .None; let own_cb: Option<ObjId> = .None
+        let own_res: Option<ObjId> = .None; let own_rot_id: Option<ObjId> = .None
+        let declared_opt: Option<ObjId> = .None; let kids_opt: Option<ObjId> = .None
+        if dstart <= total_e && dlen <= total_e - dstart {
+            let ents = doc.arena.entries.view_of()
+            for ei in 0u64..dlen {
+                let e = ents[dstart + ei]
+                match e.key.len {
+                    4u64 => if type_opt is .None && span_eq(data, pool, os, e.key, "Type") { type_opt = .Some(e.val) }
+                        else if kids_opt is .None && span_eq(data, pool, os, e.key, "Kids") { kids_opt = .Some(e.val) },
+                    5u64 => if declared_opt is .None && span_eq(data, pool, os, e.key, "Count") { declared_opt = .Some(e.val) },
+                    6u64 => if own_rot_id is .None && span_eq(data, pool, os, e.key, "Rotate") { own_rot_id = .Some(e.val) },
+                    7u64 => if own_cb is .None && span_eq(data, pool, os, e.key, "CropBox") { own_cb = .Some(e.val) },
+                    8u64 => if own_mb is .None && span_eq(data, pool, os, e.key, "MediaBox") { own_mb = .Some(e.val) },
+                    9u64 => if own_res is .None && span_eq(data, pool, os, e.key, "Resources") { own_res = .Some(e.val) },
+                    _ => {},
+                }
+            }
+        }
+        let .Some(type_id) = type_opt else {
+            fail .InvalidPageTree { msg: "page tree node missing /Type" }
+        }
+        let own_rot: Option<i64> = match own_rot_id {
+            .Some(rid) => {
+                let rres = resolve_obj(data, mut doc, rid)?
+                match arena_get(doc.arena, rres) {
+                    .Int(v) => .Some(v),
+                    .Null => .None,
+                    _ => fail .InvalidPageTree { msg: "invalid /Rotate value" },
+                }
+            },
+            .None => .None,
+        }
+        if own_mb is .Some(id) { let r = resolve_obj(data, mut doc, id)?; if arena_get(doc.arena, r) is .Null { own_mb = .None } }
+        if own_cb is .Some(id) { let r = resolve_obj(data, mut doc, id)?; if arena_get(doc.arena, r) is .Null { own_cb = .None } }
+        if own_res is .Some(id) { let r = resolve_obj(data, mut doc, id)?; if arena_get(doc.arena, r) is .Null { own_res = .None } }
+        let os = doc.objstm_pool.view_of()
+        if obj_is_name(data, doc.arena, os, type_id, "Page") {
+            if first {
+                fail .InvalidPageTree { msg: "/Pages root is not /Type /Pages" }
+            }
+            if remaining == 0u64 {
+                return PageInfo {
+                    obj_num: node_num,
+                    gen: node_gen,
+                    has_mediabox: own_mb is .Some(_),
+                    has_cropbox: own_cb is .Some(_),
+                    has_resources: own_res is .Some(_),
+                    has_rotate: own_rot is .Some(_),
+                    inh_mediabox: if own_mb is .Some(_) { own_mb } else { node_inh.mediabox },
+                    inh_cropbox: if own_cb is .Some(_) { own_cb } else { node_inh.cropbox },
+                    inh_resources: if own_res is .Some(_) { own_res } else { node_inh.resources },
+                    inh_rotate: if own_rot is .Some(_) { own_rot } else { node_inh.rotate },
+                }
+            }
+            remaining -= 1u64
+        } else if obj_is_name(data, doc.arena, os, type_id, "Pages") {
+            if first {
+                // fast path: if the root's declared count equals its kid count, each kid
+                // contributes exactly one page, so page index == kid index.
+                let declared = match declared_opt {
+                    .Some(did) => {
+                        let dres = resolve_obj(data, mut doc, did)?
+                        match arena_get(doc.arena, dres) {
+                            .Int(v) => if v >= 0 { v.to_u64() } else { 0u64 },
+                            _ => 0u64,
+                        }
+                    },
+                    .None => 0u64,
+                }
+                let .Some(kids_id) = kids_opt else {
+                    fail .InvalidPageTree { msg: "/Pages node missing /Kids" }
+                }
+                let kids_res = resolve_obj(data, mut doc, kids_id)?
+                let .Array { start, len } = arena_get(doc.arena, kids_res) else {
+                    fail .InvalidPageTree { msg: "/Kids is not an array" }
+                }
+                let s0 = start.to_u64(); let nkids = len.to_u64()
+                let total_items = doc.arena.items.len()
+                if s0 > total_items || nkids > total_items - s0 {
+                    fail .InvalidPageTree { msg: "/Kids array out of bounds" }
+                }
+                let next_inh = InheritedAttrs {
+                    mediabox: if own_mb is .Some(_) { own_mb } else { node_inh.mediabox },
+                    cropbox: if own_cb is .Some(_) { own_cb } else { node_inh.cropbox },
+                    resources: if own_res is .Some(_) { own_res } else { node_inh.resources },
+                    rotate: if own_rot is .Some(_) { own_rot } else { node_inh.rotate },
+                }
+                if declared == nkids && target < nkids {
+                    // Start directly at the requested kid.
+                    stack.push(PageCursor { inh: next_inh, kids_s: s0, kids_n: nkids, next: target })
+                    remaining = 0u64
+                } else {
+                    stack.push(PageCursor { inh: next_inh, kids_s: s0, kids_n: nkids, next: 0u64 })
+                    remaining = target
+                }
+                first = false
+            } else {
+                let next_inh = InheritedAttrs {
+                    mediabox: if own_mb is .Some(_) { own_mb } else { node_inh.mediabox },
+                    cropbox: if own_cb is .Some(_) { own_cb } else { node_inh.cropbox },
+                    resources: if own_res is .Some(_) { own_res } else { node_inh.resources },
+                    rotate: if own_rot is .Some(_) { own_rot } else { node_inh.rotate },
+                }
+                // Skip this whole subtree when its declared /Count fits before the target.
+                let mut_skip = 0u64
+                match declared_opt {
+                    .Some(did) => {
+                        let dres = resolve_obj(data, mut doc, did)?
+                        match arena_get(doc.arena, dres) {
+                            .Int(v) => if v > 0 && remaining >= v.to_u64() { mut_skip = v.to_u64() },
+                            _ => {}
+                        }
+                    },
+                    .None => {}
+                }
+                // Note: skipping is checked by the parent before entering; see below.
+                let _ = mut_skip
+                let .Some(kids_id) = kids_opt else {
+                    fail .InvalidPageTree { msg: "/Pages node missing /Kids" }
+                }
+                let kids_res = resolve_obj(data, mut doc, kids_id)?
+                let .Array { start, len } = arena_get(doc.arena, kids_res) else {
+                    fail .InvalidPageTree { msg: "/Kids is not an array" }
+                }
+                let s0 = start.to_u64(); let nkids = len.to_u64()
+                let total_items = doc.arena.items.len()
+                if s0 > total_items || nkids > total_items - s0 {
+                    fail .InvalidPageTree { msg: "/Kids array out of bounds" }
+                }
+                stack.push(PageCursor { inh: next_inh, kids_s: s0, kids_n: nkids, next: 0u64 })
+            }
+        } else {
+            fail .InvalidPageTree { msg: "unexpected /Type in page tree" }
+        }
+
+        // Advance to the next node from the stack.
+        let have = false
+        while stack.len() > 0u64 {
+            let fi = stack.len() - 1u64
+            let cur = stack[fi]
+            if cur.next >= cur.kids_n {
+                stack.truncate(fi)
+                continue
+            }
+            let kid_id = doc.arena.items[cur.kids_s + cur.next]
+            stack[fi].next += 1u64
+            let .Ref { num: knum, gen: kgen } = arena_get(doc.arena, kid_id) else {
+                fail .InvalidPageTree { msg: "/Kids entry is not an indirect reference" }
+            }
+            // Peek a Pages child's /Count to skip entire subtrees in O(1).
+            let kid_idx = knum.to_u64()
+            if kid_idx < visited.len() && visited[kid_idx] == 0 && xref_gen_matches(doc, knum, kgen) {
+                let kd = get_obj(data, mut doc, knum)?
+                if arena_get(doc.arena, kd) is .Dict { .. } {
+                    let os2 = doc.objstm_pool.view_of()
+                    let typ = dict_get(data, doc.arena, os2, kd, "Type")
+                    if typ is .Some(t_oid) && obj_is_name(data, doc.arena, os2, t_oid, "Pages") {
+                        if dict_get(data, doc.arena, os2, kd, "Count") is .Some(cid) {
+                            let cres = resolve_obj(data, mut doc, cid)?
+                            if arena_get(doc.arena, cres) is .Int(cv) && cv > 0 && remaining >= cv.to_u64() && remaining > 0u64 {
+                                remaining -= cv.to_u64()
+                                continue
+                            }
+                        }
+                    } else if typ is .Some(t_oid) && obj_is_name(data, doc.arena, os2, t_oid, "Page") {
+                        // leaf peek: avoid re-reading it as a full node when it is the target
+                        if remaining == 0u64 {
+                            // let main loop parse it fully for inherited attributes
+                            node_num = knum; node_gen = kgen; node_inh = cur.inh
+                            // mark as already fetched? main loop will fetch again, cheap.
+                            have = true
+                            break
+                        }
+                        remaining -= 1u64
+                        continue
+                    }
+                }
+            }
+            node_num = knum; node_gen = kgen; node_inh = cur.inh
+            have = true
+            break
+        }
+        if !have {
+            fail .InvalidPageTree { msg: "page index out of range" }
+        }
+    }
+    fail .InvalidPageTree { msg: "page index out of range" }
+}

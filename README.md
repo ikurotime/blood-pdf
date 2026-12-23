@@ -54,28 +54,30 @@ Medidos en local con el adaptador de la arena, en un Apple M3 Pro con 18 GB:
 | Monstruos | Sesiones extremas que termina a tiempo | 16 de 16 |
 
 La conformidad corresponde al corpus del 22 de diciembre de 2026. El día 23 la arena añadió doce
-pruebas, siete de ellas de JBIG2, que BloodPDF todavía no lee.
+pruebas, siete de ellas de JBIG2, que BloodPDF ya decodifica.
 
 Terminar no es ganar: en casi todos los monstruos hay lectores más rápidos. Los tiempos, la memoria y
 la comparación con el resto están en [BENCHMARKS.md](BENCHMARKS.md).
 
 ## Qué entiende
 
-- **Compresión:** Flate, LZW, RunLength, ASCIIHex, ASCII85, CCITT G3 y G4, y JPEG.
+- **Compresión:** Flate, LZW, RunLength, ASCIIHex, ASCII85, CCITT G3 y G4, JBIG2, JPEG y JPEG 2000 (JPX/JP2).
 - **Color:** Gray, RGB, CMYK, Lab, Indexed, Separation y DeviceN.
-- **Dibujo:** sombreados de los tipos 1 a 7, patrones, guiones, recortes, transparencia, modos de
-  fusión y máscaras suaves.
-- **Texto:** TrueType y Type0 con sus contornos reales, Type3 y CMaps embebidos.
+- **Dibujo:** sombreados de los tipos 1 a 7, patrones, guiones, recortes, transparencia, todos los
+  modos de fusión ISO 32000 y máscaras suaves; imágenes de 1 bit con relleno de fila correcto.
+- **Texto:** TrueType, CFF/Type1 incrustadas y Type0 con contornos reales, Type3 y CMaps embebidos;
+  las 14 fuentes estándar usan sus métricas AFM y codificaciones.
 - **Documento:** capas opcionales, anotaciones con apariencia propia, CropBox y cifrado RC4 y AES-128.
 
 ## Qué le falta
 
-- **Tipografía fina:** las fuentes CFF, Type1 y las 14 estándar se dibujan como cajas, no como letras.
-  Un PDF que dependa de ellas no se podrá leer.
-- **Filtros:** JPEG 2000 (JPX) y JBIG2.
+- **Tipografía fina:** las 14 fuentes estándar sin incrustar se siguen dibujando como cajas (con sus
+  métricas reales), y algunos detalles avanzados de CFF/Type1 (seac, flex de Type1) son aproximados.
+- **JPEG 2000:** casos avanzados como múltiples tiles/partes, órdenes de progresión distintos de LRCP o `COC`.
 - **Contraseñas:** no abre documentos que pidan contraseña de usuario.
 - **Transparencia:** los grupos no aislados con mezclas complejas pueden salir mal.
-- **Memoria:** `gigapixel`, una imagen de más de 6 GB sin comprimir, necesita unos 6 GB de RAM.
+- **Memoria:** las imágenes Flate enormes se decodifican en streaming y se reducen por filas, sin
+  materializar los gigabytes descomprimidos.
 - **Extracción de texto:** solo dibuja, no copia ni busca.
 
 ## Cómo está hecho

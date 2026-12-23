@@ -367,15 +367,108 @@ fn is_delim(b: u8) -> bool {
 
 @inline(always)
 @overflow(wrap)
+fn parse_number_token(src: [u8], start: u64) -> (f64, u64) {
+    let n = src.len()
+    let i = start
+    let neg = false
+    if i < n && src[i] == '+' { i += 1u64 }
+    else if i < n && src[i] == '-' { neg = true; i += 1u64 }
+    let v: f64 = 0.0
+    while i < n {
+        let b = src[i]
+        if b >= '0' && b <= '9' { v = v * 10.0 + (b - '0').to_f64(); i += 1u64 } else { break }
+    }
+    if i < n && src[i] == '.' {
+        i += 1u64
+        let scale: f64 = 0.1
+        while i < n {
+            let b = src[i]
+            if b >= '0' && b <= '9' { v += (b - '0').to_f64() * scale; scale *= 0.1; i += 1u64 } else { break }
+        }
+    }
+    if i < n && (src[i] == 'e' || src[i] == 'E') {
+        let save_e = i
+        i += 1u64
+        let eneg = false
+        if i < n && src[i] == '-' { eneg = true; i += 1u64 }
+        else if i < n && src[i] == '+' { i += 1u64 }
+        let exp: i64 = 0i64
+        let digits: u64 = 0u64
+        while i < n && src[i] >= '0' && src[i] <= '9' {
+            if exp < 100000i64 { exp = exp * 10i64 + (src[i] - '0').to_i64() }
+            i += 1u64; digits += 1u64
+        }
+        if digits == 0u64 { i = save_e }
+        else if exp > 0i64 {
+            let p: f64 = 1.0
+            for _ in 0..exp.to_u64() { p *= 10.0 }
+            if eneg { v /= p } else { v *= p }
+        }
+    }
+    while i < n && !is_delim(src[i]) { i += 1u64 }
+    if neg { v = -v }
+    (v, i)
+}
+
+@inline(always)
+fn known_op_2(b0: u8, b1: u8) -> str {
+    if b0 == 'B' && b1 == 'T' { return "BT" }
+    if b0 == 'E' && b1 == 'T' { return "ET" }
+    if b0 == 'T' && b1 == 'f' { return "Tf" }
+    if b0 == 'T' && b1 == 'd' { return "Td" }
+    if b0 == 'T' && b1 == 'D' { return "TD" }
+    if b0 == 'T' && b1 == 'm' { return "Tm" }
+    if b0 == 'T' && b1 == '*' { return "T*" }
+    if b0 == 'T' && b1 == 'J' { return "TJ" }
+    if b0 == 'T' && b1 == 'c' { return "Tc" }
+    if b0 == 'T' && b1 == 'w' { return "Tw" }
+    if b0 == 'T' && b1 == 'z' { return "Tz" }
+    if b0 == 'T' && b1 == 's' { return "Ts" }
+    if b0 == 'T' && b1 == 'L' { return "TL" }
+    if b0 == 'T' && b1 == 'r' { return "Tr" }
+    if b0 == 'c' && b1 == 'm' { return "cm" }
+    if b0 == 'r' && b1 == 'e' { return "re" }
+    if b0 == 'r' && b1 == 'g' { return "rg" }
+    if b0 == 'R' && b1 == 'G' { return "RG" }
+    if b0 == 'g' && b1 == 's' { return "gs" }
+    if b0 == 'D' && b1 == 'o' { return "Do" }
+    if b0 == 'B' && b1 == 'I' { return "BI" }
+    if b0 == 'E' && b1 == 'I' { return "EI" }
+    if b0 == 'W' && b1 == '*' { return "W*" }
+    if b0 == 'f' && b1 == '*' { return "f*" }
+    if b0 == 'B' && b1 == '*' { return "B*" }
+    if b0 == 'b' && b1 == '*' { return "b*" }
+    if b0 == 'c' && b1 == 's' { return "cs" }
+    if b0 == 'C' && b1 == 'S' { return "CS" }
+    if b0 == 's' && b1 == 'c' { return "sc" }
+    if b0 == 'S' && b1 == 'C' { return "SC" }
+    if b0 == 's' && b1 == 'h' { return "sh" }
+    if b0 == 'r' && b1 == 'i' { return "ri" }
+    if b0 == 'd' && b1 == '0' { return "d0" }
+    if b0 == 'd' && b1 == '1' { return "d1" }
+    "?"
+}
+
+@inline(always)
+fn known_op_3(b0: u8, b1: u8, b2: u8) -> str {
+    if b0 == 'B' && b1 == 'M' && b2 == 'C' { return "BMC" }
+    if b0 == 'B' && b1 == 'D' && b2 == 'C' { return "BDC" }
+    if b0 == 'E' && b1 == 'M' && b2 == 'C' { return "EMC" }
+    if b0 == 's' && b1 == 'c' && b2 == 'n' { return "scn" }
+    if b0 == 'S' && b1 == 'C' && b2 == 'N' { return "SCN" }
+    "?"
+}
+
+@inline(always)
+@overflow(wrap)
 fn next_node_end(src: [u8], pos: u64) -> (Node, u64) needs { std.tasks.Tasks } fails { Error } {
     let n = src.len()
     let i = skip_ws(src, pos)
     if i >= n { return (.Eof, i) }
     let b = src[i]
     if (b >= '0' && b <= '9') || b == '+' || b == '-' || b == '.' {
-        let j = i
-        while j < n && !is_delim(src[j]) { j += 1u64 }
-        return (.V(.Num(parse_number_at(src, i, j))), j)
+        let (v, j) = parse_number_token(src, i)
+        return (.V(.Num(v)), j)
     }
     if b == '/' || b == '(' || b == '<' || b == '[' {
         let v = parse_val(src, i)?
@@ -385,9 +478,16 @@ fn next_node_end(src: [u8], pos: u64) -> (Node, u64) needs { std.tasks.Tasks } f
     let j = i
     while j < n && !is_delim(src[j]) { j += 1u64 }
     if j == i { j += 1u64 }
-    if j == i + 1u64 {
+    let klen = j - i
+    if klen == 1u64 {
         let one = one_char_op(src[i])
         if one != "?" { return (.Op(one), j) }
+    } else if klen == 2u64 {
+        let k = known_op_2(src[i], src[i + 1u64])
+        if k != "?" { return (.Op(k), j) }
+    } else if klen == 3u64 {
+        let k = known_op_3(src[i], src[i + 1u64], src[i + 2u64])
+        if k != "?" { return (.Op(k), j) }
     }
     let tok = std.text.from_utf8_lossy(src[i..j])
     if tok == "true" { return (.V(.Bool(true)), j) }
@@ -664,7 +764,8 @@ fn sample_bits(samples: [u8], bitpos: u64, bpc: u64) -> u64 {
 fn img_pixel_color(img: ImgData, ix: u64, iy: u64, mut out: Vec<f64>) {
     let nc = img_components(img)
     let maxv = if img.bpc >= 16u64 { 65535.0 } else if img.bpc == 0u64 { 1.0 } else { ((1u64 << img.bpc.to_u32()) - 1u64).to_f64() }
-    let base_bit = (iy * img.w + ix) * nc * img.bpc
+    let row_bits = ((img.w * nc * img.bpc + 7u64) / 8u64) * 8u64
+    let base_bit = iy * row_bits + ix * nc * img.bpc
     for c in 0..nc {
         let raw = sample_bits(img.samples.view_of(), base_bit + c * img.bpc, img.bpc)
         let v = raw.to_f64() / maxv
@@ -676,6 +777,39 @@ fn img_pixel_color(img: ImgData, ix: u64, iy: u64, mut out: Vec<f64>) {
             // default stencil: 0 paints, 1 transparent (Decode [0 1]) -- inverted convention handled by caller
         }
         out.push(v)
+    }
+}
+
+fn img_pixel_rgb_fast(img: ImgData, ix: u64, iy: u64) -> (f64, f64, f64) {
+    let nc = img_components(img)
+    let off = (iy * img.w + ix) * nc
+    let s = img.samples.view_of()
+    if off + nc > s.len() { return (0.0, 0.0, 0.0) }
+    let dec = img.decode.view_of()
+    if img.cs.kind == 0u8 {
+        let v0 = s[off].to_f64() / 255.0
+        let v = if dec.len() >= 2u64 { dec[0] + v0 * (dec[1] - dec[0]) } else { v0 }
+        let vv = clamp01(v)
+        (vv, vv, vv)
+    } else if img.cs.kind == 1u8 {
+        let v0 = s[off].to_f64() / 255.0
+        let v1 = s[off + 1u64].to_f64() / 255.0
+        let v2 = s[off + 2u64].to_f64() / 255.0
+        let r0 = if dec.len() >= 2u64 { dec[0] + v0 * (dec[1] - dec[0]) } else { v0 }
+        let g0 = if dec.len() >= 4u64 { dec[2] + v1 * (dec[3] - dec[2]) } else { v1 }
+        let b0 = if dec.len() >= 6u64 { dec[4] + v2 * (dec[5] - dec[4]) } else { v2 }
+        (clamp01(r0), clamp01(g0), clamp01(b0))
+    } else {
+        let v0 = s[off].to_f64() / 255.0
+        let v1 = s[off + 1u64].to_f64() / 255.0
+        let v2 = s[off + 2u64].to_f64() / 255.0
+        let v3 = s[off + 3u64].to_f64() / 255.0
+        let c0 = if dec.len() >= 2u64 { dec[0] + v0 * (dec[1] - dec[0]) } else { v0 }
+        let m0 = if dec.len() >= 4u64 { dec[2] + v1 * (dec[3] - dec[2]) } else { v1 }
+        let y0 = if dec.len() >= 6u64 { dec[4] + v2 * (dec[5] - dec[4]) } else { v2 }
+        let k0 = if dec.len() >= 8u64 { dec[6] + v3 * (dec[7] - dec[6]) } else { v3 }
+        let cc = clamp01(c0); let mm = clamp01(m0); let yy = clamp01(y0); let kk = clamp01(k0)
+        ((1.0 - cc) * (1.0 - kk), (1.0 - mm) * (1.0 - kk), (1.0 - yy) * (1.0 - kk))
     }
 }
 
@@ -718,7 +852,8 @@ fn draw_image(mut c: Canvas, st: GState, img: ImgData) {
                 let ix = std.num.min<u64>(std.f64.floor(ux * img.w.to_f64()).to_u64(), img.w - 1u64)
                 let iy = std.num.min<u64>(std.f64.floor((1.0 - uy) * img.h.to_f64()).to_u64(), img.h - 1u64)
                 if img.is_mask {
-                    let raw = sample_bits(img.samples.view_of(), (iy * img.w + ix) * img.bpc, img.bpc)
+                    let mask_row_bits = ((img.w * img.bpc + 7u64) / 8u64) * 8u64
+                    let raw = sample_bits(img.samples.view_of(), iy * mask_row_bits + ix * img.bpc, img.bpc)
                     let painted = if raw == 0u64 { true } else { false }
                     if 2u64 < img.decode.len() + 2u64 && img.decode.len() >= 2u64 {
                         // if explicit Decode [0 1], raw 0 paints; if [1 0], raw 1 paints
@@ -736,7 +871,8 @@ fn draw_image(mut c: Canvas, st: GState, img: ImgData) {
                     let skip = false
                     if img.mask_ranges.len() >= 2u64 * img.cs.ncomp && img.cs.ncomp > 0u64 {
                         let nc0 = img.cs.ncomp
-                        let base_bit = (iy * img.w + ix) * nc0 * img.bpc
+                        let mr_bits = ((img.w * nc0 * img.bpc + 7u64) / 8u64) * 8u64
+                        let base_bit = iy * mr_bits + ix * nc0 * img.bpc
                         let all_in = true
                         for k in 0..nc0 {
                             let rv = sample_bits(img.samples.view_of(), base_bit + k * img.bpc, img.bpc).to_f64()
@@ -757,9 +893,14 @@ fn draw_image(mut c: Canvas, st: GState, img: ImgData) {
                                 alpha = alpha * (sm.2[mi].to_f64() / 255.0)
                             }
                         }
-                        comps.clear()
-                        img_pixel_color(img, ix, iy, mut comps)
-                        let (r, g, b) = cs_to_rgb(img.cs, comps.view_of())
+                        let fast_rgb = img.bpc == 8u64 && img.cs.kind <= 2u8 && img.cs.kind != 3u8
+                        let (r, g, b) = if fast_rgb {
+                            img_pixel_rgb_fast(img, ix, iy)
+                        } else {
+                            comps.clear()
+                            img_pixel_color(img, ix, iy, mut comps)
+                            cs_to_rgb(img.cs, comps.view_of())
+                        }
                         composite_pixel(mut c, px.to_u64(), py.to_u64(), Color.new(r, g, b), alpha, st.blend, st.soft_mask.view_of())
                     }
                 }
@@ -780,14 +921,14 @@ fn parse_img_dict(data: [u8], mut doc: pdf.Doc, dict: pdf.ObjId, stream_id: pdf.
     } else {
         match dget(data, mut doc, dict, "ColorSpace")? {
             .Some(v) => parse_colorspace(data, mut doc, v)?,
-            .None => ColorSpace.rgb()
+            .None => ColorSpace.gray()
         }
     }
+    let was_cmyk = cs.kind == 2u8
     let decode: Vec<f64> = match dget(data, mut doc, dict, "Decode")? {
         .Some(v) => read_num_array2(data, mut doc, v)?,
         .None => []
     }
-    let was_cmyk = cs.kind == 2u8
     let decode_inverted = decode.len() >= 2u64 && decode[0] > decode[1u64]
     let big_image = w > 0u64 && h > 0u64 && w * h > 60_000_000u64 && w <= 100_000u64 && h <= 100_000u64
     let raw_samples = if big_image {
@@ -803,6 +944,27 @@ fn parse_img_dict(data: [u8], mut doc: pdf.Doc, dict: pdf.ObjId, stream_id: pdf.
     let h_use = h
     let cs_use = cs
     let samples = raw_samples
+    let is_jpx = false
+    let jpx_sig = samples.len() >= 12u64 && samples[4] == 0x6au8 && samples[5] == 0x50u8 && samples[6] == 0x20u8 && samples[7] == 0x20u8
+    let jpx_cs = samples.len() >= 2u64 && samples[0] == 0xffu8 && samples[1] == 0x4fu8
+    if jpx_sig || jpx_cs {
+        if jpx_decode(samples.view_of()) is .Some(jx) {
+            w_use = jx.w
+            h_use = jx.h
+            samples = jx.data
+            is_jpx = true
+            if jx.ncomp == 1u64 { cs_use = ColorSpace.gray() }
+            else if jx.ncomp == 2u64 && cs_use.kind == 0u8 { cs_use.ncomp = 2u64 }
+            else if jx.ncomp == 3u64 { cs_use = ColorSpace.rgb() }
+            else if jx.ncomp == 4u64 { if cs_use.kind != 2u8 { cs_use = ColorSpace.cmyk() } }
+        } else {
+            w_use = 0u64
+            h_use = 0u64
+            samples = []
+            is_jpx = true
+            cs_use = ColorSpace.gray()
+        }
+    }
     if is_jpeg {
         let rgba: Vec<u8> = []
         let (jw, jh) = image.decode_jpeg_into(samples.view_of(), image.Caps.default(), image.JpegOptions { scale: 8u32, conversion: image.JpegConversion.Pillow }, mut rgba) catch { e => fail .Bad { msg: "JPEG decode failed: $e" } }
@@ -858,7 +1020,7 @@ fn parse_img_dict(data: [u8], mut doc: pdf.Doc, dict: pdf.ObjId, stream_id: pdf.
         },
         .None => {}
     }
-    ImgData { w: w_use, h: h_use, bpc: if is_jpeg { 8u64 } else { bpc }, cs: cs_use, is_mask: is_mask, samples: samples, decode: if is_jpeg { [] } else { decode }, smask: sm, mask_ranges: mask_ranges_use }
+    ImgData { w: w_use, h: h_use, bpc: if is_jpeg || is_jpx { 8u64 } else { bpc }, cs: cs_use, is_mask: is_mask, samples: samples, decode: if is_jpeg || is_jpx { [] } else { decode }, smask: sm, mask_ranges: mask_ranges_use }
 }
 
 fn read_num_array2(data: [u8], mut doc: pdf.Doc, id: pdf.ObjId) -> Vec<f64> fails { Error } {
@@ -942,28 +1104,73 @@ fn paint_triangle(mut c: Canvas, sh: Shading, total: Matrix, p0: [f64], p1: [f64
         let r2 = p2[2u64]; let g2 = p2[3u64]; let b2 = p2[4u64]
         let same = r0 == r1 && g0 == g1 && b0 == b1 && r0 == r2 && g0 == g2 && b0 == b2
         let const_col = Color.new(clamp01(r0), clamp01(g0), clamp01(b0))
-        let pyf = miny
-        while pyf < maxy {
-            let cy = pyf + 0.5
-            let pxf = minx
-            while pxf < maxx {
-                let cx = pxf + 0.5
-                let l0 = ((y1 - y2) * (cx - x2) + (x2 - x1) * (cy - y2)) * inv_den
-                let l1 = ((y2 - y0) * (cx - x2) + (x0 - x2) * (cy - y2)) * inv_den
+        let a0 = (y1 - y2) * inv_den
+        let b0c = (x2 - x1) * inv_den
+        let c0 = -a0 * x2 - b0c * y2
+        let a1 = (y2 - y0) * inv_den
+        let b1c = (x0 - x2) * inv_den
+        let c1 = -a1 * x2 - b1c * y2
+        let dr0 = r0 - r2; let dr1 = r1 - r2
+        let dg0 = g0 - g2; let dg1 = g1 - g2
+        let db0 = b0 - b2; let db1 = b1 - b2
+        let rdx = a0 * dr0 + a1 * dr1
+        let gdx = a0 * dg0 + a1 * dg1
+        let bdx = a0 * db0 + a1 * db1
+        let py = miny.to_i64()
+        let py_end = maxy.to_i64()
+        let px0 = minx.to_i64()
+        let px_end = maxx.to_i64()
+        let fast_blit = alpha >= 0.999999 && blend == 0u8 && c.opaque
+        while py < py_end {
+            let cy = py.to_f64() + 0.5
+            let cx0 = minx + 0.5
+            let l0_row = a0 * cx0 + b0c * cy + c0
+            let l1_row = a1 * cx0 + b1c * cy + c1
+            let rr_row = r2 + l0_row * dr0 + l1_row * dr1
+            let gg_row = g2 + l0_row * dg0 + l1_row * dg1
+            let bb_row = b2 + l0_row * db0 + l1_row * db1
+            let l0 = l0_row; let l1 = l1_row
+            let rr = rr_row; let gg = gg_row; let bb = bb_row
+            let px = px0
+            while px < px_end {
                 let l2 = 1.0 - l0 - l1
                 if l0 >= -0.0001 && l1 >= -0.0001 && l2 >= -0.0001 {
                     if same {
-                        composite_pixel(mut c, pxf.to_u64(), pyf.to_u64(), const_col, alpha, blend, [])
+                        if fast_blit {
+                            let pi = py.to_u64() * c.w + px.to_u64()
+                            if c.clip[pi] == 255u8 {
+                                let di = pi * 3u64
+                                c.rgb[di] = to_u8_sat(const_col.r * 255.0)
+                                c.rgb[di + 1u64] = to_u8_sat(const_col.g * 255.0)
+                                c.rgb[di + 2u64] = to_u8_sat(const_col.b * 255.0)
+                            } else {
+                                composite_pixel(mut c, px.to_u64(), py.to_u64(), const_col, alpha, blend, [])
+                            }
+                        } else {
+                            composite_pixel(mut c, px.to_u64(), py.to_u64(), const_col, alpha, blend, [])
+                        }
                     } else {
-                        let rr = clamp01(r0 * l0 + r1 * l1 + r2 * l2)
-                        let gg = clamp01(g0 * l0 + g1 * l1 + g2 * l2)
-                        let bb = clamp01(b0 * l0 + b1 * l1 + b2 * l2)
-                        composite_pixel(mut c, pxf.to_u64(), pyf.to_u64(), Color.new(rr, gg, bb), alpha, blend, [])
+                        let cr = clamp01(rr); let cg = clamp01(gg); let cb = clamp01(bb)
+                        if fast_blit {
+                            let pi = py.to_u64() * c.w + px.to_u64()
+                            if c.clip[pi] == 255u8 {
+                                let di = pi * 3u64
+                                c.rgb[di] = to_u8_sat(cr * 255.0)
+                                c.rgb[di + 1u64] = to_u8_sat(cg * 255.0)
+                                c.rgb[di + 2u64] = to_u8_sat(cb * 255.0)
+                            } else {
+                                composite_pixel(mut c, px.to_u64(), py.to_u64(), Color.new(cr, cg, cb), alpha, blend, [])
+                            }
+                        } else {
+                            composite_pixel(mut c, px.to_u64(), py.to_u64(), Color.new(cr, cg, cb), alpha, blend, [])
+                        }
                     }
                 }
-                pxf += 1.0
+                l0 += a0; l1 += a1
+                rr += rdx; gg += gdx; bb += bdx
+                px += 1i64
             }
-            pyf += 1.0
+            py += 1i64
         }
         return
     }
@@ -1596,6 +1803,15 @@ fn blend_from_name(name: str) -> u8 {
     if name == "HardLight" { return 4u8 }
     if name == "Difference" { return 5u8 }
     if name == "Luminosity" { return 6u8 }
+    if name == "Darken" { return 7u8 }
+    if name == "Lighten" { return 8u8 }
+    if name == "ColorDodge" { return 9u8 }
+    if name == "ColorBurn" { return 10u8 }
+    if name == "Exclusion" { return 11u8 }
+    if name == "SoftLight" { return 12u8 }
+    if name == "Hue" { return 13u8 }
+    if name == "Saturation" { return 14u8 }
+    if name == "Color" { return 15u8 }
     0u8
 }
 
@@ -2242,6 +2458,26 @@ pub fn run_content(data: [u8], mut doc: pdf.Doc, src: [u8], res: Resources, mut 
                         path.line_to(arg_num(operands.view_of(), 0u64), arg_num(operands.view_of(), 1u64))
                         operands.clear()
                         continue
+                    } else if ob == 'c' {
+                        path.curve_to(arg_num(operands.view_of(), 0u64), arg_num(operands.view_of(), 1u64), arg_num(operands.view_of(), 2u64), arg_num(operands.view_of(), 3u64), arg_num(operands.view_of(), 4u64), arg_num(operands.view_of(), 5u64))
+                        operands.clear()
+                        continue
+                    } else if ob == 'v' {
+                        let cx = path.cx
+                        let cy = path.cy
+                        path.curve_to(cx, cy, arg_num(operands.view_of(), 0u64), arg_num(operands.view_of(), 1u64), arg_num(operands.view_of(), 2u64), arg_num(operands.view_of(), 3u64))
+                        operands.clear()
+                        continue
+                    } else if ob == 'y' {
+                        path.curve_to(arg_num(operands.view_of(), 0u64), arg_num(operands.view_of(), 1u64), arg_num(operands.view_of(), 2u64), arg_num(operands.view_of(), 3u64), arg_num(operands.view_of(), 2u64), arg_num(operands.view_of(), 3u64))
+                        operands.clear()
+                        continue
+                    } else if ob == 'h' {
+                        path.close()
+                        operands.clear()
+                        continue
+                    } else if ob == 'r' {
+                        // 're' is length 2, handled below, but keep one-char ops fast
                     } else if ob == 'S' {
                         if pending_clip != 0u8 {
                             clip_path(mut c, path, st.ctm, pending_clip == 1u8)
@@ -2253,6 +2489,11 @@ pub fn run_content(data: [u8], mut doc: pdf.Doc, src: [u8], res: Resources, mut 
                         operands.clear()
                         continue
                     }
+                }
+                if op == "re" {
+                    path.rect(arg_num(operands.view_of(), 0u64), arg_num(operands.view_of(), 1u64), arg_num(operands.view_of(), 2u64), arg_num(operands.view_of(), 3u64))
+                    operands.clear()
+                    continue
                 }
                 if op == "BMC" {
                 } else if op == "BDC" {
@@ -2482,8 +2723,11 @@ pub fn run_content(data: [u8], mut doc: pdf.Doc, src: [u8], res: Resources, mut 
                                     .Stream { dict, .. } => dict,
                                     _ => rid
                                 }
-                                let img = parse_img_dict(data, mut doc, dict, rid)?
-                                draw_image(mut c, st, img)
+                                if draw_image_stream_big(data, mut doc, dict, rid, st, mut c)? {
+                                } else {
+                                    let img = parse_img_dict(data, mut doc, dict, rid)?
+                                    draw_image(mut c, st, img)
+                                }
                             } else {
                                 draw_form(data, mut doc, rid, res, st, mut c, mut fc, depth)?
                             }
@@ -2872,7 +3116,10 @@ pub struct SimpleFontInfo {
     pub bbox: Vec<f64>,
     pub missing: f64,
     pub ff_key: u64,
-    pub has_ff: bool
+    pub has_ff: bool,
+    pub enc_kind: u8,
+    pub font_kind: u8,
+    pub enc_explicit: bool
 }
 
 pub struct Type0FontInfo {
@@ -2886,7 +3133,8 @@ pub struct Type0FontInfo {
     pub w_ranges: Vec<(u64, u64, f64)>,
     pub w_arrays: Vec<(u64, Vec<f64>)>,
     pub ff_key: u64,
-    pub has_ff: bool
+    pub has_ff: bool,
+    pub font_kind: u8
 }
 
 pub fn Type0FontInfo.width(info: Type0FontInfo, cid: u64) -> f64 {
@@ -2904,14 +3152,22 @@ pub fn Type0FontInfo.width(info: Type0FontInfo, cid: u64) -> f64 {
 pub struct FontCache {
     pub ttfs: Map<u64, Ttf>,
     pub simple: Map<u64, SimpleFontInfo>,
-    pub type0: Map<u64, Type0FontInfo>
+    pub type0: Map<u64, Type0FontInfo>,
+    pub glyph_paths: Map<u64, Path>,
+    pub cffs: Map<u64, CffFont>,
+    pub type1s: Map<u64, Type1Font>,
+    pub type1_paths: Map<str, Path>
 }
 
 pub fn FontCache.new() -> FontCache {
     FontCache {
         ttfs: Map.new<u64, Ttf>(),
         simple: Map.new<u64, SimpleFontInfo>(),
-        type0: Map.new<u64, Type0FontInfo>()
+        type0: Map.new<u64, Type0FontInfo>(),
+        glyph_paths: Map.new<u64, Path>(),
+        cffs: Map.new<u64, CffFont>(),
+        type1s: Map.new<u64, Type1Font>(),
+        type1_paths: Map.new<str, Path>()
     }
 }
 
@@ -3294,6 +3550,40 @@ fn load_ttf_cached(data: [u8], mut doc: pdf.Doc, mut fc: FontCache, ff: pdf.ObjI
     (key, fc.ttfs.contains(key))
 }
 
+fn load_cff_cached(data: [u8], mut doc: pdf.Doc, mut fc: FontCache, ff: pdf.ObjId) -> (u64, bool) {
+    let key = pdf.obj_key(ff)
+    if !fc.cffs.contains(key) {
+        let dec = decode_stream(data, mut doc, ff, 33_554_432u64) catch { Error.Bad { .. } => [], Error.Pdf { .. } => [] }
+        if dec.len() > 0u64 {
+            match parse_cff(dec) {
+                .Some(cf) => { fc.cffs.insert(key, cf) },
+                .None => {}
+            }
+        }
+    }
+    (key, fc.cffs.contains(key))
+}
+
+fn load_type1_cached(data: [u8], mut doc: pdf.Doc, mut fc: FontCache, ff: pdf.ObjId) -> (u64, bool) {
+    let key = pdf.obj_key(ff)
+    if !fc.type1s.contains(key) {
+        let dec = decode_stream(data, mut doc, ff, 33_554_432u64) catch { Error.Bad { .. } => [], Error.Pdf { .. } => [] }
+        if dec.len() > 0u64 {
+            match parse_type1(dec.view_of()) {
+                .Some(t1) => { fc.type1s.insert(key, t1) },
+                .None => {}
+            }
+        }
+    }
+    (key, fc.type1s.contains(key))
+}
+
+fn glyph_name_for_code(data: [u8], mut doc: pdf.Doc, font_dict: pdf.ObjId, code: u64, enc_kind: u8) -> str {
+    let diff = encoding_differences(data, mut doc, font_dict, code)
+    if diff != "" { return diff }
+    enc_glyph_name(enc_kind, code)
+}
+
 fn show_simple(data: [u8], mut doc: pdf.Doc, res: Resources, mut st: GState, mut c: Canvas, mut fc: FontCache, depth: u64, font_dict: pdf.ObjId, text: [u8]) needs { std.tasks.Tasks } fails { Error } {
     let fkey = pdf.obj_key(font_dict)
     let cached: Option<SimpleFontInfo> = match fc.simple.lookup(fkey) {
@@ -3311,17 +3601,74 @@ fn show_simple(data: [u8], mut doc: pdf.Doc, res: Resources, mut st: GState, mut
             let missing: f64 = match desc { .Some(d) => match dget(data, mut doc, d, "MissingWidth")? { .Some(v) => as_f64(data, mut doc, v)? ?? 0.0, .None => 0.0 }, .None => 0.0 }
             let ff_key: u64 = 0u64
             let has_ff = false
+            let font_kind: u8 = 0u8
             if desc is .Some(dsc) {
                 match dget(data, mut doc, dsc, "FontFile2")? {
                     .Some(ff) => {
                         let (k, ok) = load_ttf_cached(data, mut doc, mut fc, ff)
                         ff_key = k
                         has_ff = ok
+                        if ok { font_kind = 1u8 }
                     },
                     .None => {}
                 }
+                if !has_ff {
+                    match dget(data, mut doc, dsc, "FontFile3")? {
+                        .Some(ff) => {
+                            let (k, ok) = load_cff_cached(data, mut doc, mut fc, ff)
+                            ff_key = k
+                            has_ff = ok
+                            if ok { font_kind = 2u8 }
+                        },
+                        .None => {}
+                    }
+                }
+                if !has_ff {
+                    match dget(data, mut doc, dsc, "FontFile")? {
+                        .Some(ff) => {
+                            let (k, ok) = load_type1_cached(data, mut doc, mut fc, ff)
+                            ff_key = k
+                            has_ff = ok
+                            if ok { font_kind = 3u8 }
+                        },
+                        .None => {}
+                    }
+                }
             }
-            let inf = SimpleFontInfo { first: first, widths: widths, base_font: base_font, bbox: bbox, missing: missing, ff_key: ff_key, has_ff: has_ff }
+            let enc_kind: u8 = if base_font.contains("Symbol") { 3u8 } else if base_font.contains("Zapf") { 4u8 } else { 0u8 }
+            let enc_explicit = dget(data, mut doc, font_dict, "Encoding")? is .Some(_)
+            match dget(data, mut doc, font_dict, "Encoding")? {
+                .Some(ev) => {
+                    let erid = resolve(data, mut doc, ev)?
+                    match pdf.arena_get(doc.arena, erid) {
+                        .Name(sp) => {
+                            let nm = pdf.span_to_str_lossy(data, doc.arena.pool.view_of(), doc.objstm_pool.view_of(), sp)
+                            if nm == "WinAnsiEncoding" { enc_kind = 1u8 }
+                            else if nm == "MacRomanEncoding" { enc_kind = 2u8 }
+                            else if nm == "StandardEncoding" { enc_kind = 0u8 }
+                            else if nm == "SymbolSetEncoding" { enc_kind = 3u8 }
+                            else if nm == "ZapfDingbatsEncoding" { enc_kind = 4u8 }
+                        },
+                        .Dict { .. } => {
+                            match dget(data, mut doc, erid, "BaseEncoding")? {
+                                .Some(bv) => {
+                                    if as_name(data, mut doc, bv)? is .Some(nm) {
+                                        if nm == "WinAnsiEncoding" { enc_kind = 1u8 }
+                                        else if nm == "MacRomanEncoding" { enc_kind = 2u8 }
+                                        else if nm == "StandardEncoding" { enc_kind = 0u8 }
+                                        else if nm == "SymbolSetEncoding" { enc_kind = 3u8 }
+                                        else if nm == "ZapfDingbatsEncoding" { enc_kind = 4u8 }
+                                    }
+                                },
+                                .None => {}
+                            }
+                        },
+                        _ => {}
+                    }
+                },
+                .None => {}
+            }
+            let inf = SimpleFontInfo { first: first, widths: widths, base_font: base_font, bbox: bbox, missing: missing, ff_key: ff_key, has_ff: has_ff, enc_kind: enc_kind, font_kind: font_kind, enc_explicit: enc_explicit }
             fc.simple.insert(fkey, inf.clone())
             inf
         }
@@ -3336,8 +3683,8 @@ fn show_simple(data: [u8], mut doc: pdf.Doc, res: Resources, mut st: GState, mut
             let w_units = info.missing
             let wu2 = if info.widths.len() > 0u64 {
                 let idx = code.to_i64() - info.first
-                if idx >= 0i64 && idx.to_u64() < info.widths.len() { info.widths[idx.to_u64()] } else { standard_width(info.base_font, code) }
-            } else { standard_width(info.base_font, code) }
+                if idx >= 0i64 && idx.to_u64() < info.widths.len() { info.widths[idx.to_u64()] } else { standard_width_enc(info.base_font, code, info.enc_kind) }
+            } else { standard_width_enc(info.base_font, code, info.enc_kind) }
             units += if wu2 > 0.0 { wu2 } else { w_units }
             if code == 32u64 { spaces += 1u64 }
         }
@@ -3359,23 +3706,99 @@ fn show_simple(data: [u8], mut doc: pdf.Doc, res: Resources, mut st: GState, mut
             let idx = code.to_i64() - info.first
             if idx >= 0i64 && idx.to_u64() < info.widths.len() { w_units = info.widths[idx.to_u64()] }
         } else {
-            w_units = standard_width(info.base_font, code)
+            w_units = standard_width_enc(info.base_font, code, info.enc_kind)
         }
-        if w_units <= 0.0 { w_units = standard_width(info.base_font, code) }
+        if w_units <= 0.0 { w_units = standard_width_enc(info.base_font, code, info.enc_kind) }
         let w_em = w_units / 1000.0
         let fs = Matrix { a: st.font_size * st.th, b: 0.0, c: 0.0, d: st.font_size, e: 0.0, f: st.trise }
         let gctm = fm.mul(fs).mul(st.tm).mul(st.ctm)
         let drew = false
-        if info.has_ff {
-            let gp: Path = match fc.ttfs.get_view(info.ff_key) {
-                .Some(ttf) => {
-                    let gid = ttf_cmap4(ttf, code)
-                    if gid > 0u64 { ttf_glyph_path(ttf, gid) } else { Path.new() }
-                },
-                .None => Path.new()
+        if info.has_ff && info.font_kind == 1u8 {
+            let gid = match fc.ttfs.get_view(info.ff_key) {
+                .Some(ttf) => ttf_cmap4(ttf, code),
+                .None => 0u64
             }
+            let gp: Path = if gid > 0u64 {
+                let gkey = (info.ff_key << 32u64) | (gid & 0xffff_ffffu64)
+                match fc.glyph_paths.lookup(gkey) {
+                    .Some(p) => p.clone(),
+                    .None => {
+                        let np = match fc.ttfs.get_view(info.ff_key) {
+                            .Some(ttf) => ttf_glyph_path(ttf, gid),
+                            .None => Path.new()
+                        }
+                        if !np.is_empty() { fc.glyph_paths.insert(gkey, np.clone()) }
+                        np
+                    }
+                }
+            } else { Path.new() }
             if !gp.is_empty() {
                 paint_glyph_path(data, mut doc, mut c, gp, gctm, st, st.tr_mode, mut fc)?
+            }
+            if gid > 0u64 { drew = true }
+        } else if info.has_ff && info.font_kind == 2u8 {
+            let gid_fast: u64 = if !info.enc_explicit {
+                match fc.cffs.get_view(info.ff_key) {
+                    .Some(cff) => if cff.has_encoding { cff.encoding.lookup(code) ?? 999999u64 } else { 999999u64 },
+                    .None => 999999u64
+                }
+            } else { 999999u64 }
+            let mut_gid: u64 = gid_fast
+            if mut_gid == 999999u64 {
+                let nm = glyph_name_for_code(data, mut doc, font_dict, code, info.enc_kind)
+                mut_gid = match fc.cffs.get_view(info.ff_key) {
+                    .Some(cff) => cff.name_to_gid.lookup(nm) ?? 0u64,
+                    .None => 0u64
+                }
+                if mut_gid == 0u64 {
+                    mut_gid = match fc.cffs.get_view(info.ff_key) {
+                        .Some(cff) => if cff.has_encoding { cff.encoding.lookup(code) ?? 0u64 } else { 0u64 },
+                        .None => 0u64
+                    }
+                }
+            }
+            let gid = mut_gid
+            if gid > 0u64 {
+                let gkey = (info.ff_key << 32u64) | (gid & 0xffff_ffffu64)
+                let gp: Path = match fc.glyph_paths.lookup(gkey) {
+                    .Some(p) => p.clone(),
+                    .None => {
+                        let wtmp: Vec<f64> = Vec.with_capacity(1)
+                        let np = match fc.cffs.get_view(info.ff_key) {
+                            .Some(cff) => cff_glyph_path(cff, gid, mut wtmp),
+                            .None => Path.new()
+                        }
+                        if !np.is_empty() { fc.glyph_paths.insert(gkey, np.clone()) }
+                        np
+                    }
+                }
+                if !gp.is_empty() {
+                    paint_glyph_path(data, mut doc, mut c, gp, gctm, st, st.tr_mode, mut fc)?
+                }
+                drew = true
+            }
+        } else if info.has_ff && info.font_kind == 3u8 {
+            let nm = glyph_name_for_code(data, mut doc, font_dict, code, info.enc_kind)
+            let t1_has = if nm != "" {
+                match fc.type1s.get_view(info.ff_key) { .Some(t1) => t1.glyphs.contains(nm.clone()), .None => false }
+            } else { false }
+            if nm != "" && t1_has {
+                let pkey = "${info.ff_key}:${nm}"
+                let gp: Path = match fc.type1_paths.lookup(pkey.clone()) {
+                    .Some(p) => p.clone(),
+                    .None => {
+                        let wtmp: Vec<f64> = Vec.with_capacity(1)
+                        let np = match fc.type1s.get_view(info.ff_key) {
+                            .Some(t1) => type1_glyph_path(t1, nm, mut wtmp) ?? Path.new(),
+                            .None => Path.new()
+                        }
+                        if !np.is_empty() { fc.type1_paths.insert(pkey, np.clone()) }
+                        np
+                    }
+                }
+                if !gp.is_empty() {
+                    paint_glyph_path(data, mut doc, mut c, gp, gctm, st, st.tr_mode, mut fc)?
+                }
                 drew = true
             }
         }
@@ -3631,17 +4054,30 @@ fn show_type0(data: [u8], mut doc: pdf.Doc, res: Resources, mut st: GState, mut 
             }
             let ff_key: u64 = 0u64
             let has_ff = false
+            let font_kind: u8 = 0u8
             if desc is .Some(dsc) {
                 match dget(data, mut doc, dsc, "FontFile2")? {
                     .Some(ff) => {
                         let (k, ok) = load_ttf_cached(data, mut doc, mut fc, ff)
                         ff_key = k
                         has_ff = ok
+                        if ok { font_kind = 1u8 }
                     },
                     .None => {}
                 }
+                if !has_ff {
+                    match dget(data, mut doc, dsc, "FontFile3")? {
+                        .Some(ff) => {
+                            let (k, ok) = load_cff_cached(data, mut doc, mut fc, ff)
+                            ff_key = k
+                            has_ff = ok
+                            if ok { font_kind = 2u8 }
+                        },
+                        .None => {}
+                    }
+                }
             }
-            let inf = Type0FontInfo { vertical: vertical, identity: identity, cmap: cm, cidfont: cidfont, c2g: c2g, has_c2g: has_c2g, dw: dw, w_ranges: w_ranges, w_arrays: w_arrays, ff_key: ff_key, has_ff: has_ff }
+            let inf = Type0FontInfo { vertical: vertical, identity: identity, cmap: cm, cidfont: cidfont, c2g: c2g, has_c2g: has_c2g, dw: dw, w_ranges: w_ranges, w_arrays: w_arrays, ff_key: ff_key, has_ff: has_ff, font_kind: font_kind }
             fc.type0.insert(fkey, inf.clone())
             inf
         }
@@ -3675,10 +4111,20 @@ fn show_type0(data: [u8], mut doc: pdf.Doc, res: Resources, mut st: GState, mut 
         let w_em = w_units / 1000.0
         let fs = Matrix { a: st.font_size * st.th, b: 0.0, c: 0.0, d: st.font_size, e: 0.0, f: st.trise }
         let drew = false
-        if info.has_ff {
-            let gp: Path = match fc.ttfs.get_view(info.ff_key) {
-                .Some(ttf) => ttf_glyph_path(ttf, gid),
-                .None => Path.new()
+        if info.has_ff && info.font_kind == 1u8 {
+            let gp: Path = {
+                let gkey = (info.ff_key << 32u64) | (gid & 0xffff_ffffu64)
+                match fc.glyph_paths.lookup(gkey) {
+                    .Some(p) => p.clone(),
+                    .None => {
+                        let np = match fc.ttfs.get_view(info.ff_key) {
+                            .Some(ttf) => ttf_glyph_path(ttf, gid),
+                            .None => Path.new()
+                        }
+                        if !np.is_empty() { fc.glyph_paths.insert(gkey, np.clone()) }
+                        np
+                    }
+                }
             }
             if !gp.is_empty() {
                 let tm_use = st.tm
@@ -3690,8 +4136,42 @@ fn show_type0(data: [u8], mut doc: pdf.Doc, res: Resources, mut st: GState, mut 
                 }
                 let gctm = fm.mul(fs).mul(tm_use).mul(st.ctm)
                 paint_glyph_path(data, mut doc, mut c, gp, gctm, st, st.tr_mode, mut fc)?
-                drew = true
             }
+            if gid > 0u64 { drew = true }
+        } else if info.has_ff && info.font_kind == 2u8 {
+            let cff_gid: u64 = match fc.cffs.get_view(info.ff_key) {
+                .Some(cff) => {
+                    if cff.is_cid {
+                        cff.cid_to_gid.lookup(cid) ?? gid
+                    } else { gid }
+                },
+                .None => gid
+            }
+            let gkey = (info.ff_key << 32u64) | (cff_gid & 0xffff_ffffu64)
+            let gp: Path = match fc.glyph_paths.lookup(gkey) {
+                .Some(p) => p.clone(),
+                .None => {
+                    let wtmp: Vec<f64> = Vec.with_capacity(1)
+                    let np = match fc.cffs.get_view(info.ff_key) {
+                        .Some(cff) => cff_glyph_path(cff, cff_gid, mut wtmp),
+                        .None => Path.new()
+                    }
+                    if !np.is_empty() { fc.glyph_paths.insert(gkey, np.clone()) }
+                    np
+                }
+            }
+            if !gp.is_empty() {
+                let tm_use = st.tm
+                if info.vertical {
+                    let sx = -w_em * 0.5 * st.font_size * st.th
+                    let sy = -0.88 * st.font_size
+                    let tr = Matrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: sx, f: sy }
+                    tm_use = tr.mul(st.tm)
+                }
+                let gctm = fm.mul(fs).mul(tm_use).mul(st.ctm)
+                paint_glyph_path(data, mut doc, mut c, gp, gctm, st, st.tr_mode, mut fc)?
+            }
+            if cff_gid > 0u64 { drew = true }
         }
         if !drew {
             let gp = Path.new()
@@ -3764,4 +4244,452 @@ fn show_text(data: [u8], mut doc: pdf.Doc, res: Resources, mut st: GState, mut c
     } else {
         show_simple(data, mut doc, res, mut st, mut c, mut fc, depth, fdict, text.view_of())?
     }
+}
+
+// ---------------------------------------------------------------- streaming huge Flate images
+
+struct BigImageStream {
+    h: u64,
+    ncomp: u64,
+    cs_kind: u8,
+    decode: Vec<f64>,
+    row_bytes: u64,
+    stride: u64,
+    pred: u64,
+    png: bool,
+    bw: u64,
+    bh: u64,
+    ix_map: Vec<u64>,
+    iy_map: Vec<u64>,
+    order: Vec<u64>,
+    row_buf: Vec<u8>,
+    prev_row: Vec<u8>,
+    cur_row: Vec<u8>,
+    row_fill: u64,
+    row_i: u64,
+    order_pos: u64,
+    out_rgb: Vec<f32>,
+    ok: bool,
+}
+
+fn bigstream_blit(row: [u8], iy: u64, ncomp: u64, cs_kind: u8, decode: [f64],
+    ix_map: [u64], iy_map: [u64], order: [u64], mut order_pos: u64, bw: u64, mut out_rgb: [f32]) -> u64 {
+    let on = order.len()
+    while order_pos < on && iy_map[order[order_pos]] < iy { order_pos += 1u64 }
+    while order_pos < on && iy_map[order[order_pos]] == iy {
+        let ry = order[order_pos]
+        let base = ry * bw * 3u64
+        for cx in 0..bw {
+            let off = ix_map[cx] * ncomp
+            let r: f64 = 0.0
+            let g: f64 = 0.0
+            let b: f64 = 0.0
+            if cs_kind == 0u8 {
+                let v0 = row[off].to_f64() / 255.0
+                let v = if decode.len() >= 2u64 { decode[0] + v0 * (decode[1] - decode[0]) } else { v0 }
+                let vv = clamp01(v)
+                r = vv; g = vv; b = vv
+            } else if cs_kind == 1u8 {
+                let v0 = row[off].to_f64() / 255.0
+                let v1 = row[off + 1u64].to_f64() / 255.0
+                let v2 = row[off + 2u64].to_f64() / 255.0
+                let r0 = if decode.len() >= 2u64 { decode[0] + v0 * (decode[1] - decode[0]) } else { v0 }
+                let g0 = if decode.len() >= 4u64 { decode[2] + v1 * (decode[3] - decode[2]) } else { v1 }
+                let b0 = if decode.len() >= 6u64 { decode[4] + v2 * (decode[5] - decode[4]) } else { v2 }
+                r = clamp01(r0); g = clamp01(g0); b = clamp01(b0)
+            } else {
+                let v0 = row[off].to_f64() / 255.0
+                let v1 = row[off + 1u64].to_f64() / 255.0
+                let v2 = row[off + 2u64].to_f64() / 255.0
+                let v3 = row[off + 3u64].to_f64() / 255.0
+                let c0 = if decode.len() >= 2u64 { decode[0] + v0 * (decode[1] - decode[0]) } else { v0 }
+                let m0 = if decode.len() >= 4u64 { decode[2] + v1 * (decode[3] - decode[2]) } else { v1 }
+                let y0 = if decode.len() >= 6u64 { decode[4] + v2 * (decode[5] - decode[4]) } else { v2 }
+                let k0 = if decode.len() >= 8u64 { decode[6] + v3 * (decode[7] - decode[6]) } else { v3 }
+                let cc = clamp01(c0); let mm = clamp01(m0); let yy = clamp01(y0); let kk = clamp01(k0)
+                r = (1.0 - cc) * (1.0 - kk)
+                g = (1.0 - mm) * (1.0 - kk)
+                b = (1.0 - yy) * (1.0 - kk)
+            }
+            let di = base + cx * 3u64
+            out_rgb[di] = r.to_f32()
+            out_rgb[di + 1u64] = g.to_f32()
+            out_rgb[di + 2u64] = b.to_f32()
+        }
+        order_pos += 1u64
+    }
+    order_pos
+}
+
+fn bigstream_finish_row(mut s: BigImageStream) {
+    let rb = s.row_bytes
+    if s.png {
+        let tag = s.row_buf[0]
+        let bpp = std.num.max<u64>(s.ncomp, 1u64)
+        if tag == 0u8 {
+            for i in 0..rb { s.cur_row[i] = s.row_buf[1u64 + i] }
+        } else if tag == 1u8 {
+            for i in 0..rb {
+                let x = s.row_buf[1u64 + i].to_u32()
+                let a = if i >= bpp { s.cur_row[i - bpp].to_u32() } else { 0u32 }
+                s.cur_row[i] = ((x + a) & 255u32).to_u8()
+            }
+        } else if tag == 2u8 {
+            if s.row_i == 0u64 {
+                for i in 0..rb { s.cur_row[i] = s.row_buf[1u64 + i] }
+            } else {
+                for i in 0..rb {
+                    let x = s.row_buf[1u64 + i].to_u32()
+                    let up = s.prev_row[i].to_u32()
+                    s.cur_row[i] = ((x + up) & 255u32).to_u8()
+                }
+            }
+        } else if tag == 3u8 {
+            for i in 0..rb {
+                let x = s.row_buf[1u64 + i].to_u32()
+                let a = if i >= bpp { s.cur_row[i - bpp].to_u32() } else { 0u32 }
+                let up = if s.row_i > 0u64 { s.prev_row[i].to_u32() } else { 0u32 }
+                s.cur_row[i] = ((x + ((a + up) >> 1u32)) & 255u32).to_u8()
+            }
+        } else if tag == 4u8 {
+            for i in 0..rb {
+                let x = s.row_buf[1u64 + i].to_u32()
+                let a = if i >= bpp { s.cur_row[i - bpp].to_u32() } else { 0u32 }
+                let up = if s.row_i > 0u64 { s.prev_row[i].to_u32() } else { 0u32 }
+                let cc = if s.row_i > 0u64 && i >= bpp { s.prev_row[i - bpp].to_u32() } else { 0u32 }
+                let ai = a.to_i64(); let bi = up.to_i64(); let ci = cc.to_i64()
+                let p = ai + bi - ci
+                let pa = if p >= ai { p - ai } else { ai - p }
+                let pb = if p >= bi { p - bi } else { bi - p }
+                let pc = if p >= ci { p - ci } else { ci - p }
+                let pr: u32 = if pa <= pb && pa <= pc { a } else if pb <= pc { up } else { cc }
+                s.cur_row[i] = ((x + pr) & 255u32).to_u8()
+            }
+        } else {
+            s.ok = false
+            return
+        }
+        let iy = s.row_i
+        let out_rgb = std.mem.replace<Vec<f32>>(mut s.out_rgb, [])
+        let newpos = bigstream_blit(s.cur_row.view_of(), iy, s.ncomp, s.cs_kind, s.decode.view_of(),
+            s.ix_map.view_of(), s.iy_map.view_of(), s.order.view_of(), mut s.order_pos, s.bw, mut out_rgb)
+        s.out_rgb = move out_rgb
+        s.order_pos = newpos
+        let tmp = std.mem.replace<Vec<u8>>(mut s.prev_row, [])
+        s.prev_row = std.mem.replace<Vec<u8>>(mut s.cur_row, [])
+        s.cur_row = tmp
+        s.row_i += 1u64
+    } else {
+        if s.pred == 2u64 {
+            let bpp = std.num.max<u64>(s.ncomp, 1u64)
+            for i in bpp..rb {
+                let v = s.row_buf[i].to_u32() + s.row_buf[i - bpp].to_u32()
+                s.row_buf[i] = (v & 255u32).to_u8()
+            }
+        }
+        let iy = s.row_i
+        let out_rgb = std.mem.replace<Vec<f32>>(mut s.out_rgb, [])
+        let newpos = bigstream_blit(s.row_buf.view_of(), iy, s.ncomp, s.cs_kind, s.decode.view_of(),
+            s.ix_map.view_of(), s.iy_map.view_of(), s.order.view_of(), mut s.order_pos, s.bw, mut out_rgb)
+        s.out_rgb = move out_rgb
+        s.order_pos = newpos
+        s.row_i += 1u64
+    }
+    s.row_fill = 0u64
+}
+
+fn bigstream_feed(mut s: BigImageStream, data: [u8]) {
+    if !s.ok { return }
+    let n = data.len()
+    let at: u64 = 0u64
+    while at < n && s.ok {
+        let need = s.stride - s.row_fill
+        let take = std.num.min<u64>(need, n - at)
+        let dst = s.row_fill
+        for k in 0..take { s.row_buf[dst + k] = data[at + k] }
+        s.row_fill += take
+        at += take
+        if s.row_fill >= s.stride {
+            if s.row_i >= s.h {
+                s.ok = false
+                return
+            }
+            bigstream_finish_row(mut s)
+        }
+    }
+}
+
+fn draw_image_stream_big(data: [u8], mut doc: pdf.Doc, dict: pdf.ObjId, stream_id: pdf.ObjId, st: GState, mut c: Canvas) -> bool fails { Error } {
+    let w = match dget(data, mut doc, dict, "Width")? { .Some(v) => match as_i64(data, mut doc, v)? { .Some(n) => n.to_u64(), .None => 0u64 }, .None => 0u64 }
+    let h = match dget(data, mut doc, dict, "Height")? { .Some(v) => match as_i64(data, mut doc, v)? { .Some(n) => n.to_u64(), .None => 0u64 }, .None => 0u64 }
+    if w == 0u64 || h == 0u64 || w > 100_000u64 || h > 1_000_000u64 || w * h <= 60_000_000u64 { return false }
+    let is_mask = match dget(data, mut doc, dict, "ImageMask")? { .Some(v) => as_bool(data, mut doc, v)? ?? false, .None => false }
+    if is_mask { return false }
+    let bpc = match dget(data, mut doc, dict, "BitsPerComponent")? { .Some(v) => match as_i64(data, mut doc, v)? { .Some(n) => n.to_u64(), .None => 8u64 }, .None => 8u64 }
+    if bpc != 8u64 { return false }
+    let cs = match dget(data, mut doc, dict, "ColorSpace")? {
+        .Some(v) => parse_colorspace(data, mut doc, v)?,
+        .None => ColorSpace.rgb()
+    }
+    if cs.kind > 2u8 || cs.ncomp == 0u64 || cs.ncomp > 4u64 { return false }
+    let ncomp = cs.ncomp
+    // Keep complex alpha/mask cases on the verified generic path.
+    match dget(data, mut doc, dict, "SMask")? {
+        .Some(v) => {
+            let r = resolve(data, mut doc, v)?
+            if !(pdf.arena_get(doc.arena, r) is .Null) { return false }
+        },
+        .None => {}
+    }
+    match dget(data, mut doc, dict, "Mask")? {
+        .Some(v) => {
+            let r = resolve(data, mut doc, v)?
+            if !(pdf.arena_get(doc.arena, r) is .Null) { return false }
+        },
+        .None => {}
+    }
+    // Axis-aligned transform only (no rotation/skew).
+    if std.f64.abs(st.ctm.b) > 1e-12 || std.f64.abs(st.ctm.c) > 1e-12 { return false }
+    let minx: f64 = 0.0; let miny: f64 = 0.0; let maxx: f64 = 0.0; let maxy: f64 = 0.0
+    let corners: [(f64, f64); 4] = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+    for k in 0..4u64 {
+        let p = corners[k]
+        let (dx, dy) = st.ctm.apply(p.0, p.1)
+        if k == 0u64 { minx = dx; maxx = dx; miny = dy; maxy = dy }
+        else {
+            if dx < minx { minx = dx }
+            if dx > maxx { maxx = dx }
+            if dy < miny { miny = dy }
+            if dy > maxy { maxy = dy }
+        }
+    }
+    if maxx <= 0.0 || maxy <= 0.0 || minx >= c.w.to_f64() || miny >= c.h.to_f64() { return true }
+    let px0 = std.f64.floor(max_f64(minx, 0.0)).to_i64()
+    let py0 = std.f64.floor(max_f64(miny, 0.0)).to_i64()
+    let px1 = std.f64.ceil(min_f64(maxx, c.w.to_f64())).to_i64()
+    let py1 = std.f64.ceil(min_f64(maxy, c.h.to_f64())).to_i64()
+    if px1 <= px0 || py1 <= py0 { return true }
+    let bw = (px1 - px0).to_u64()
+    let bh = (py1 - py0).to_u64()
+    let inv = st.ctm.inverse()
+    let ix_map: Vec<u64> = Vec.with_capacity(bw)
+    for cx in 0..bw {
+        let px = (px0 + cx.to_i64()).to_f64() + 0.5
+        let (ux, _) = inv.apply(px, 0.0)
+        let ix = clamp_index(std.f64.floor(ux * w.to_f64()).to_i64(), w)
+        ix_map.push(ix)
+    }
+    let iy_map: Vec<u64> = Vec.with_capacity(bh)
+    for ry in 0..bh {
+        let py = (py0 + ry.to_i64()).to_f64() + 0.5
+        let (_, uy) = inv.apply(0.0, py)
+        let iy = clamp_index(std.f64.floor((1.0 - uy) * h.to_f64()).to_i64(), h)
+        iy_map.push(iy)
+    }
+    let order: Vec<u64> = Vec.with_capacity(bh)
+    for ry in 0..bh {
+        let key = ry
+        let ky = iy_map[ry]
+        let j = order.len()
+        order.push(key)
+        let pos = j
+        while pos > 0u64 && iy_map[order[pos - 1u64]] > ky {
+            order[pos] = order[pos - 1u64]
+            pos -= 1u64
+        }
+        order[pos] = key
+    }
+    // Single FlateDecode only.
+    let filter_id = dget(data, mut doc, dict, "Filter")?
+    match filter_id {
+        .None => return false,
+        .Some(fid) => {
+            let rfil = resolve(data, mut doc, fid)?
+            match pdf.arena_get(doc.arena, rfil) {
+                .Name(sp) => {
+                    let nm = pdf.span_to_str_lossy(data, doc.arena.pool.view_of(), doc.objstm_pool.view_of(), sp)
+                    if nm != "FlateDecode" && nm != "Fl" { return false }
+                },
+                .Array { start, len } => {
+                    if len != 1u32 { return false }
+                    let it = doc.arena.items[start.to_u64()]
+                    let itr = resolve(data, mut doc, it)?
+                    match pdf.arena_get(doc.arena, itr) {
+                        .Name(sp) => {
+                            let nm = pdf.span_to_str_lossy(data, doc.arena.pool.view_of(), doc.objstm_pool.view_of(), sp)
+                            if nm != "FlateDecode" && nm != "Fl" { return false }
+                        },
+                        _ => return false
+                    }
+                },
+                _ => return false
+            }
+        }
+    }
+    let parms_opt: Option<pdf.ObjId> = match dget(data, mut doc, dict, "DecodeParms")? {
+        .None => .None,
+        .Some(pid) => {
+            let rp = resolve(data, mut doc, pid)?
+            match pdf.arena_get(doc.arena, rp) {
+                .Array { start, len } => {
+                    if len != 1u32 { return false }
+                    let it = doc.arena.items[start.to_u64()]
+                    .Some(resolve(data, mut doc, it)?)
+                },
+                _ => .Some(rp)
+            }
+        }
+    }
+    let pred = parm_or(data, mut doc, parms_opt, "Predictor", 1u64)?
+    let colors = parm_or(data, mut doc, parms_opt, "Colors", ncomp)?
+    let bpc_p = parm_or(data, mut doc, parms_opt, "BitsPerComponent", 8u64)?
+    let cols = parm_or(data, mut doc, parms_opt, "Columns", w)?
+    if bpc_p != 8u64 || colors != ncomp || cols != w { return false }
+    if pred != 1u64 && pred != 2u64 && (pred < 10u64 || pred > 15u64) { return false }
+    let row_bytes = w * ncomp
+    if row_bytes == 0u64 || row_bytes > 16_777_216u64 { return false }
+    let png = pred >= 10u64 && pred <= 15u64
+    let stride = row_bytes + if png { 1u64 } else { 0u64 }
+    let expected = h * stride
+    if expected > 7_500_000_000u64 { return false }
+    let decode: Vec<f64> = match dget(data, mut doc, dict, "Decode")? {
+        .Some(v) => read_num_array2(data, mut doc, v)?,
+        .None => []
+    }
+    let rid = resolve(data, mut doc, stream_id)?
+    let .Stream { data_src, data_start, data_len, .. } = pdf.arena_get(doc.arena, rid) else { return false }
+    if data_len < 6u64 { return false }
+    let zdata: [u8] = match data_src {
+        .Main => {
+            if data_start > data.len() || data_len > data.len() - data_start { return false }
+            data[data_start..(data_start + data_len)]
+        },
+        .Pool => {
+            let p = doc.arena.pool.view_of()
+            if data_start > p.len() || data_len > p.len() - data_start { return false }
+            p[data_start..(data_start + data_len)]
+        },
+        .ObjStm => {
+            let p = doc.objstm_pool.view_of()
+            if data_start > p.len() || data_len > p.len() - data_start { return false }
+            p[data_start..(data_start + data_len)]
+        }
+    }
+    let s = BigImageStream {
+        h: h, ncomp: ncomp, cs_kind: cs.kind, decode: decode,
+        row_bytes: row_bytes, stride: stride, pred: pred, png: png,
+        bw: bw, bh: bh, ix_map: move ix_map, iy_map: move iy_map, order: move order,
+        row_buf: Vec.filled(stride, 0u8),
+        prev_row: Vec.filled(row_bytes, 0u8),
+        cur_row: Vec.filled(row_bytes, 0u8),
+        row_fill: 0u64, row_i: 0u64, order_pos: 0u64,
+        out_rgb: Vec.filled(bh * bw * 3u64, 0.0f32),
+        ok: true
+    }
+    let dec = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: expected })
+    let out: Vec<u8> = Vec.with_capacity(65536)
+    let hdr: Vec<u8> = [0x1fu8, 0x8bu8, 8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 3u8]
+    let hr = dec.push_bounded(hdr.view_of(), 65536u64, mut out) catch {
+        std.compress.gzip.Error.BadMagic => { return false },
+        std.compress.gzip.Error.Corrupt => { return false },
+        std.compress.gzip.Error.Truncated => { return false },
+        std.compress.gzip.Error.ChecksumMismatch => { return false },
+        std.compress.gzip.Error.OutputTooLarge => { return false }
+    }
+    let _ = hr
+    let empty: Vec<u8> = []
+    let step: u64 = 65536u64
+    let body_len = data_len - 6u64
+    let crc: u32 = 0u32
+    let total: u64 = 0u64
+    let boff: u64 = 0u64
+    while boff < body_len && s.ok {
+        let take = std.num.min<u64>(step, body_len - boff)
+        let chunk = zdata[(2u64 + boff)..(2u64 + boff + take)]
+        let pr = dec.push_bounded(chunk, step, mut out) catch {
+        std.compress.gzip.Error.BadMagic => { return false },
+        std.compress.gzip.Error.Corrupt => { return false },
+        std.compress.gzip.Error.Truncated => { return false },
+        std.compress.gzip.Error.ChecksumMismatch => { return false },
+        std.compress.gzip.Error.OutputTooLarge => { return false }
+    }
+        boff += take
+        let curp = pr.1
+        while true {
+            if curp > 0u64 {
+                let sl = out[0..curp]
+                crc = std.hash.crc32_from(crc, sl)
+                total += curp
+                bigstream_feed(mut s, sl)
+                out.clear()
+            }
+            if curp < step { break }
+            let pr2 = dec.push_bounded(empty.view_of(), step, mut out) catch {
+        std.compress.gzip.Error.BadMagic => { return false },
+        std.compress.gzip.Error.Corrupt => { return false },
+        std.compress.gzip.Error.Truncated => { return false },
+        std.compress.gzip.Error.ChecksumMismatch => { return false },
+        std.compress.gzip.Error.OutputTooLarge => { return false }
+    }
+            curp = pr2.1
+        }
+    }
+    // Drain any remaining staged output.
+    let drain = true
+    while drain && s.ok {
+        let pr = dec.push_bounded(empty.view_of(), step, mut out) catch {
+        std.compress.gzip.Error.BadMagic => { return false },
+        std.compress.gzip.Error.Corrupt => { return false },
+        std.compress.gzip.Error.Truncated => { return false },
+        std.compress.gzip.Error.ChecksumMismatch => { return false },
+        std.compress.gzip.Error.OutputTooLarge => { return false }
+    }
+        let p = pr.1
+        if p > 0u64 {
+            let sl = out[0..p]
+            crc = std.hash.crc32_from(crc, sl)
+            total += p
+            bigstream_feed(mut s, sl)
+            out.clear()
+        }
+        if p == 0u64 { drain = false }
+    }
+    if !s.ok || s.row_i != h || total != expected { return false }
+    let trailer: Vec<u8> = Vec.filled(8u64, 0u8)
+    std.bytes.store_u32_le_slice(mut trailer, 0u64, crc)
+    std.bytes.store_u32_le_slice(mut trailer, 4u64, (total & 0xffff_ffffu64).to_u32())
+    let tr = dec.push_bounded(trailer.view_of(), step, mut out) catch {
+        std.compress.gzip.Error.BadMagic => { return false },
+        std.compress.gzip.Error.Corrupt => { return false },
+        std.compress.gzip.Error.Truncated => { return false },
+        std.compress.gzip.Error.ChecksumMismatch => { return false },
+        std.compress.gzip.Error.OutputTooLarge => { return false }
+    }
+    let _ = tr
+    let _ = dec.finish(mut out) catch {
+        std.compress.gzip.Error.BadMagic => { return false },
+        std.compress.gzip.Error.Corrupt => { return false },
+        std.compress.gzip.Error.Truncated => { return false },
+        std.compress.gzip.Error.ChecksumMismatch => { return false },
+        std.compress.gzip.Error.OutputTooLarge => { return false }
+    }
+    if out.len() > 0u64 { bigstream_feed(mut s, out.slice(0u64, out.len())) }
+    if !s.ok || s.row_i != h { return false }
+    let ppy0 = std.num.max<i64>(py0, 0i64)
+    let ppx0 = std.num.max<i64>(px0, 0i64)
+    let _ = ppy0; let _ = ppx0
+    for ry in 0..bh {
+        let py = (py0 + ry.to_i64()).to_u64()
+        for cx in 0..bw {
+            let px = (px0 + cx.to_i64()).to_u64()
+            let di = (ry * bw + cx) * 3u64
+            let colv = Color.new(clamp01(s.out_rgb[di].to_f64()), clamp01(s.out_rgb[di + 1u64].to_f64()), clamp01(s.out_rgb[di + 2u64].to_f64()))
+            composite_pixel(mut c, px, py, colv, st.fill_alpha, st.blend, st.soft_mask.view_of())
+        }
+    }
+    true
+}
+
+fn clamp_index(v: i64, n: u64) -> u64 {
+    if v < 0i64 { 0u64 } else if v.to_u64() >= n { n - 1u64 } else { v.to_u64() }
 }

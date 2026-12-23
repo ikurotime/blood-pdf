@@ -1078,6 +1078,7 @@ pub struct Canvas {
     pub clip: Vec<u8>,
     pub a: Vec<u8>,
     pub knockout: bool,
+    pub opaque: bool,
     pub clip_x0: u64,
     pub clip_y0: u64,
     pub clip_x1: u64,
@@ -1094,7 +1095,7 @@ pub fn Canvas.new(w: u64, h: u64) -> Canvas {
     let a: Vec<u8> = Vec.filled(n, 255u8)
     let active: Vec<u32> = Vec.with_capacity(n)
     for i in 0..n { active.push(i.to_u32()) }
-    Canvas { w: w, h: h, rgb: move rgb, clip: move clip, a: move a, knockout: false, clip_x0: 0u64, clip_y0: 0u64, clip_x1: w, clip_y1: h, clip_active: move active, pat_cache: Map.new<str, Tile>(), form_cache: Map.new<str, FormTex>() }
+    Canvas { w: w, h: h, rgb: move rgb, clip: move clip, a: move a, knockout: false, opaque: true, clip_x0: 0u64, clip_y0: 0u64, clip_x1: w, clip_y1: h, clip_active: move active, pat_cache: Map.new<str, Tile>(), form_cache: Map.new<str, FormTex>() }
 }
 
 pub fn Canvas.new_transparent(w: u64, h: u64) -> Canvas {
@@ -1104,7 +1105,7 @@ pub fn Canvas.new_transparent(w: u64, h: u64) -> Canvas {
     let a: Vec<u8> = Vec.filled(n, 0u8)
     let active: Vec<u32> = Vec.with_capacity(n)
     for i in 0..n { active.push(i.to_u32()) }
-    Canvas { w: w, h: h, rgb: move rgb, clip: move clip, a: move a, knockout: false, clip_x0: 0u64, clip_y0: 0u64, clip_x1: w, clip_y1: h, clip_active: move active, pat_cache: Map.new<str, Tile>(), form_cache: Map.new<str, FormTex>() }
+    Canvas { w: w, h: h, rgb: move rgb, clip: move clip, a: move a, knockout: false, opaque: false, clip_x0: 0u64, clip_y0: 0u64, clip_x1: w, clip_y1: h, clip_active: move active, pat_cache: Map.new<str, Tile>(), form_cache: Map.new<str, FormTex>() }
 }
 
 fn blend_channel(mode: u8, s: f64, d: f64) -> f64 {
@@ -1123,28 +1124,108 @@ fn blend_channel(mode: u8, s: f64, d: f64) -> f64 {
     if mode == 5u8 {
         return std.f64.abs(d - s)
     }
+    if mode == 7u8 {
+        return min_f64(s, d)
+    }
+    if mode == 8u8 {
+        return max_f64(s, d)
+    }
+    if mode == 9u8 {
+        if d <= 0.0 { return 0.0 }
+        if s >= 1.0 { return 1.0 }
+        return min_f64(1.0, d / (1.0 - s))
+    }
+    if mode == 10u8 {
+        if d >= 1.0 { return 1.0 }
+        if s <= 0.0 { return 0.0 }
+        return 1.0 - min_f64(1.0, (1.0 - d) / s)
+    }
+    if mode == 11u8 {
+        return s + d - 2.0 * s * d
+    }
+    if mode == 12u8 {
+        if s <= 0.5 {
+            return d - (1.0 - 2.0 * s) * d * (1.0 - d)
+        }
+        let dd = if d <= 0.25 {
+            ((16.0 * d - 12.0) * d + 4.0) * d
+        } else {
+            std.f64.sqrt(d)
+        }
+        return d + (2.0 * s - 1.0) * (dd - d)
+    }
     s
+}
+
+fn color_lum(r: f64, g: f64, b: f64) -> f64 {
+    0.3 * r + 0.59 * g + 0.11 * b
+}
+
+fn color_set_lum(r0: f64, g0: f64, b0: f64, l: f64) -> (f64, f64, f64) {
+    let dl = l - color_lum(r0, g0, b0)
+    let r = r0 + dl
+    let g = g0 + dl
+    let b = b0 + dl
+    let ll = color_lum(r, g, b)
+    let n = min_f64(r, min_f64(g, b))
+    let x = max_f64(r, max_f64(g, b))
+    let mut_r = r; let mut_g = g; let mut_b = b
+    if n < 0.0 {
+        let d = ll - n
+        if d != 0.0 {
+            mut_r = ll + (mut_r - ll) * ll / d
+            mut_g = ll + (mut_g - ll) * ll / d
+            mut_b = ll + (mut_b - ll) * ll / d
+        }
+    }
+    if x > 1.0 {
+        let d = x - ll
+        if d != 0.0 {
+            mut_r = ll + (mut_r - ll) * (1.0 - ll) / d
+            mut_g = ll + (mut_g - ll) * (1.0 - ll) / d
+            mut_b = ll + (mut_b - ll) * (1.0 - ll) / d
+        }
+    }
+    (mut_r, mut_g, mut_b)
+}
+
+fn color_set_sat(r: f64, g: f64, b: f64, s: f64) -> (f64, f64, f64) {
+    let vals: [f64; 3] = [r, g, b]
+    let idx: [u64; 3] = [0u64, 1u64, 2u64]
+    // sort three indices ascending by value
+    if vals[idx[0]] > vals[idx[1]] { let t = idx[0]; idx[0] = idx[1]; idx[1] = t }
+    if vals[idx[1]] > vals[idx[2]] { let t = idx[1]; idx[1] = idx[2]; idx[2] = t }
+    if vals[idx[0]] > vals[idx[1]] { let t = idx[0]; idx[0] = idx[1]; idx[1] = t }
+    let mn = vals[idx[0]]
+    let mx = vals[idx[2]]
+    let out: [f64; 3] = [0.0, 0.0, 0.0]
+    if mx > mn {
+        out[idx[1]] = (vals[idx[1]] - mn) * s / (mx - mn)
+        out[idx[2]] = s
+    }
+    (out[0], out[1], out[2])
 }
 
 fn blend_rgb(mode: u8, color: Color, dr: f64, dg: f64, db: f64) -> (f64, f64, f64) {
     if mode == 6u8 {
         // Luminosity: SetLum(Cb, Lum(Cs)) with ClipColor (ISO 32000 11.3.5.3)
-        let l0: f64 = 0.3 * color.r + 0.59 * color.g + 0.11 * color.b
-        let dl: f64 = 0.3 * dr + 0.59 * dg + 0.11 * db
-        let delta: f64 = l0 - dl
-        let c0r: f64 = dr + delta
-        let c0g: f64 = dg + delta
-        let c0b: f64 = db + delta
-        let l: f64 = 0.3 * c0r + 0.59 * c0g + 0.11 * c0b
-        let n: f64 = min_f64(c0r, min_f64(c0g, c0b))
-        let x: f64 = max_f64(c0r, max_f64(c0g, c0b))
-        let c1r: f64 = if n < 0.0 { l + (c0r - l) * l / (l - n) } else { c0r }
-        let c1g: f64 = if n < 0.0 { l + (c0g - l) * l / (l - n) } else { c0g }
-        let c1b: f64 = if n < 0.0 { l + (c0b - l) * l / (l - n) } else { c0b }
-        let c2r: f64 = if x > 1.0 { l + (c1r - l) * (1.0 - l) / (x - l) } else { c1r }
-        let c2g: f64 = if x > 1.0 { l + (c1g - l) * (1.0 - l) / (x - l) } else { c1g }
-        let c2b: f64 = if x > 1.0 { l + (c1b - l) * (1.0 - l) / (x - l) } else { c1b }
-        return (c2r, c2g, c2b)
+        let l0 = color_lum(color.r, color.g, color.b)
+        return color_set_lum(dr, dg, db, l0)
+    }
+    if mode == 13u8 {
+        // Hue: SetLum(SetSat(Cs, Sat(Cb)), Lum(Cb))
+        let sat_b = max_f64(dr, max_f64(dg, db)) - min_f64(dr, min_f64(dg, db))
+        let (tr, tg, tb) = color_set_sat(color.r, color.g, color.b, sat_b)
+        return color_set_lum(tr, tg, tb, color_lum(dr, dg, db))
+    }
+    if mode == 14u8 {
+        // Saturation: SetLum(SetSat(Cb, Sat(Cs)), Lum(Cb))
+        let sat_s = max_f64(color.r, max_f64(color.g, color.b)) - min_f64(color.r, min_f64(color.g, color.b))
+        let (tr, tg, tb) = color_set_sat(dr, dg, db, sat_s)
+        return color_set_lum(tr, tg, tb, color_lum(dr, dg, db))
+    }
+    if mode == 15u8 {
+        return color_set_lum(color.r, color.g, color.b, color_lum(dr, dg, db))
     }
     (blend_channel(mode, color.r, dr), blend_channel(mode, color.g, dg), blend_channel(mode, color.b, db))
 }
@@ -1491,6 +1572,7 @@ pub fn fill_path(
 ) needs { std.tasks.Tasks } {
     if c.clip_active.len() == 0u64 { return }
     if fast_fill_axis_rect(mut c, path, ctm, color, alpha, blend, mask) { return }
+    if fast_fill_small_poly(mut c, path, ctm, color, alpha, blend, nonzero, mask) { return }
     let edges = fill_edges(path, ctm)
     let cov = raster_edges_lim(edges.view_of(), c.w, c.h, nonzero, c.clip_x0, c.clip_y0, c.clip_x1, c.clip_y1)
     composite_solid(mut c, cov, color, alpha, blend, mask)
@@ -1560,6 +1642,7 @@ pub fn composite_pixel(mut c: Canvas, px: u64, py: u64, color: Color, alpha: f64
     }
     let out_a = a + da * (1.0 - a)
     if out_a <= 0.0 { return }
+    if out_a < 0.999999 { c.opaque = false }
     let di = pi * 3u64
     let dr = c.rgb[di].to_f64() / 255.0
     let dg = c.rgb[di + 1u64].to_f64() / 255.0
@@ -1650,6 +1733,7 @@ pub fn paint_raw_pixel(mut c: Canvas, px: u64, py: u64, color: Color, alpha: f64
     let da = c.a[pi].to_f64() / 255.0
     let out_a = a + da * (1.0 - a)
     if out_a <= 0.0 { return }
+    if out_a < 0.999999 { c.opaque = false }
     let di = pi * 3u64
     let dr = c.rgb[di].to_f64() / 255.0
     let dg = c.rgb[di + 1u64].to_f64() / 255.0
@@ -1853,6 +1937,57 @@ priv fn fast_clip_rows_apply(
     let w = c.w
     let h = c.h
     let circ = detect_circle_path(path, ctm)
+    // Fast path for simple line-only polygons (including star clips): no heap edge lists.
+    let poly_ok = false
+    let poly_ne: u64 = 0u64
+    let p_ex0: [f64; 64] = [0.0; 64]
+    let p_ey0: [f64; 64] = [0.0; 64]
+    let p_ey1: [f64; 64] = [0.0; 64]
+    let p_edx: [f64; 64] = [0.0; 64]
+    let p_edir: [i32; 64] = [0i32; 64]
+    if circ is .None && path.subs.len() == 1u64 {
+        let psub = path.subs[0]
+        let pns = psub.segs.len()
+        if pns >= 2u64 && pns <= 63u64 {
+            let vx: [f64; 64] = [0.0; 64]
+            let vy: [f64; 64] = [0.0; 64]
+            let (psx, psy) = ctm.apply(psub.sx, psub.sy)
+            vx[0] = psx; vy[0] = psy
+            let pnv: u64 = 1u64
+            let pcur: bool = true
+            for i in 0..pns {
+                match psub.segs[i] {
+                    .Line { x, y } => {
+                        let (lx, ly) = ctm.apply(x, y)
+                        if pnv < 64u64 { vx[pnv] = lx; vy[pnv] = ly; pnv += 1u64 }
+                        else { pcur = false }
+                    },
+                    .Cubic { .. } => pcur = false
+                }
+            }
+            if pcur && pnv >= 3u64 {
+                let pn = if vx[pnv - 1u64] == vx[0] && vy[pnv - 1u64] == vy[0] { pnv - 1u64 } else { pnv }
+                if pn >= 3u64 {
+                    for i in 0..pn {
+                        let j = if i + 1u64 == pn { 0u64 } else { i + 1u64 }
+                        let x1 = vx[i]; let y1 = vy[i]; let x2 = vx[j]; let y2 = vy[j]
+                        if y1 == y2 { continue }
+                        let dir: i32 = if y2 > y1 { 1i32 } else { -1i32 }
+                        let (ax, ay, bx, by) = if y1 < y2 { (x1, y1, x2, y2) } else { (x2, y2, x1, y1) }
+                        if poly_ne < 64u64 {
+                            p_ex0[poly_ne] = ax
+                            p_ey0[poly_ne] = ay
+                            p_ey1[poly_ne] = by
+                            p_edx[poly_ne] = (bx - ax) / (by - ay)
+                            p_edir[poly_ne] = dir
+                            poly_ne += 1u64
+                        }
+                    }
+                    if poly_ne >= 3u64 { poly_ok = true }
+                }
+            }
+        }
+    }
     let limx0 = bx0.to_f64()
     let limx1 = bx1.to_f64()
     let events: Vec<Ev> = Vec.with_capacity(64)
@@ -1871,6 +2006,94 @@ priv fn fast_clip_rows_apply(
                     if std.f64.abs(dy) < cr {
                         let dx = std.f64.sqrt(cr2 - dy * dy)
                         add_span_events(mut events, ccx - dx, ccx + dx, inv_s, limx0, limx1)
+                    }
+                }
+                let ev_n = events.len()
+                let ej: u64 = 1u64
+                while ej < ev_n {
+                    let key = events[ej]
+                    let ei: i64 = ej.to_i64() - 1i64
+                    let eidx = ei
+                    while eidx >= 0i64 && events[eidx.to_u64()].col > key.col {
+                        let tmpe = events[eidx.to_u64()]
+                        events[eidx.to_u64() + 1u64] = tmpe
+                        eidx -= 1i64
+                    }
+                    let epos = if eidx < 0i64 { 0u64 } else { (eidx + 1i64).to_u64() }
+                    events[epos] = key
+                    ej += 1u64
+                }
+                let curcov: f64 = 0.0
+                let prev_col: i64 = if ev_n > 0u64 { events[0u64].col } else { 0i64 }
+                let k: u64 = 0u64
+                while k < ev_n {
+                    let col = events[k].col
+                    if col > prev_col && curcov > 0.0 {
+                        let covq = to_u8_sat(clamp01(curcov) * 255.0)
+                        if covq > 0u8 && col > prev_col {
+                            let x0 = std.num.max<i64>(prev_col, bx0.to_i64())
+                            let x1 = std.num.min<i64>(col, bx1.to_i64())
+                            if x1 > x0 {
+                                let rl = tmp_rows[y].len()
+                                if rl > 0u64 && tmp_rows[y][rl - 1u64].cov == covq && tmp_rows[y][rl - 1u64].x1 == x0.to_u32() {
+                                    tmp_rows[y][rl - 1u64].x1 = x1.to_u32()
+                                } else {
+                                    tmp_rows[y].push(CovRun { x0: x0.to_u32(), x1: x1.to_u32(), cov: covq })
+                                }
+                            }
+                        }
+                    }
+                    let dv: f64 = 0.0
+                    while k < ev_n && events[k].col == col { dv += events[k].dv; k += 1u64 }
+                    curcov += dv
+                    prev_col = col
+                }
+            }
+        }
+    } else if poly_ok {
+        let pcx: [f64; 65] = [0.0; 65]
+        let pcd: [i32; 65] = [0i32; 65]
+        let inv_s = 1.0 / samples.to_f64()
+        if by1 > by0 {
+            for y in by0..by1 {
+                events.clear()
+                for ss in 0..samples {
+                    let yf = y.to_f64() + (ss.to_f64() + 0.5) * inv_s
+                    let nc = 0u64
+                    for ei in 0..poly_ne {
+                        if yf >= p_ey0[ei] && yf < p_ey1[ei] {
+                            let x = p_ex0[ei] + (yf - p_ey0[ei]) * p_edx[ei]
+                            if nc < 65u64 {
+                                pcx[nc] = x; pcd[nc] = p_edir[ei]; nc += 1u64
+                            }
+                        }
+                    }
+                    if nc < 2u64 { continue }
+                    let cj: u64 = 1u64
+                    while cj < nc {
+                        let kx = pcx[cj]; let kd = pcd[cj]
+                        let ci: i64 = cj.to_i64() - 1i64
+                        let cidx = ci
+                        while cidx >= 0i64 && pcx[cidx.to_u64()] > kx {
+                            pcx[cidx.to_u64() + 1u64] = pcx[cidx.to_u64()]
+                            pcd[cidx.to_u64() + 1u64] = pcd[cidx.to_u64()]
+                            cidx -= 1i64
+                        }
+                        let cpos = if cidx < 0i64 { 0u64 } else { (cidx + 1i64).to_u64() }
+                        pcx[cpos] = kx; pcd[cpos] = kd
+                        cj += 1u64
+                    }
+                    let winding: i32 = 0
+                    let inside: bool = false
+                    let span_start: f64 = 0.0
+                    for cr in 0..nc {
+                        winding += pcd[cr]
+                        let now_in = if nonzero { winding != 0 } else { (winding & 1) != 0 }
+                        if now_in != inside {
+                            if now_in { span_start = pcx[cr] }
+                            else { add_span_events(mut events, span_start, pcx[cr], inv_s, limx0, limx1) }
+                            inside = now_in
+                        }
                     }
                 }
                 let ev_n = events.len()
@@ -2143,4 +2366,149 @@ priv fn fast_clip_rows_apply(
     } else {
         (0u64, 0u64, 0u64, 0u64)
     }
+}
+
+/// Direct scanline fill for small line-only polygons: avoids edge lists, coverage buffers
+/// and per-row temporary allocations that dominate grids of tiny shapes.
+fn fast_fill_small_poly(
+    mut c: Canvas,
+    path: Path,
+    ctm: Matrix,
+    color: Color,
+    alpha: f64,
+    blend: u8,
+    nonzero: bool,
+    mask: [u8]
+) -> bool {
+    if path.subs.len() != 1u64 || c.clip_active.len() == 0u64 { return false }
+    let sub = path.subs[0]
+    let ns = sub.segs.len()
+    if ns < 2u64 || ns > 11u64 { return false }
+    let xs: [f64; 12] = [0.0; 12]
+    let ys: [f64; 12] = [0.0; 12]
+    let (sx, sy) = ctm.apply(sub.sx, sub.sy)
+    xs[0] = sx; ys[0] = sy
+    let nv: u64 = 1u64
+    for i in 0..ns {
+        match sub.segs[i] {
+            .Line { x, y } => {
+                let (px, py) = ctm.apply(x, y)
+                if nv < 12u64 {
+                    xs[nv] = px; ys[nv] = py
+                    nv += 1u64
+                }
+            },
+            _ => return false
+        }
+    }
+    let n = if nv > 1u64 && xs[nv - 1u64] == xs[0] && ys[nv - 1u64] == ys[0] { nv - 1u64 } else { nv }
+    if n < 3u64 { return true }
+    let minx = xs[0]; let maxx = xs[0]; let miny = ys[0]; let maxy = ys[0]
+    for i in 1..n {
+        if xs[i] < minx { minx = xs[i] }
+        if xs[i] > maxx { maxx = xs[i] }
+        if ys[i] < miny { miny = ys[i] }
+        if ys[i] > maxy { maxy = ys[i] }
+    }
+    let clipx0 = c.clip_x0.to_f64(); let clipy0 = c.clip_y0.to_f64()
+    let clipx1 = c.clip_x1.to_f64(); let clipy1 = c.clip_y1.to_f64()
+    let bx0 = max_f64(max_f64(minx, clipx0), 0.0)
+    let by0 = max_f64(max_f64(miny, clipy0), 0.0)
+    let bx1 = min_f64(min_f64(maxx, clipx1), c.w.to_f64())
+    let by1 = min_f64(min_f64(maxy, clipy1), c.h.to_f64())
+    if bx1 <= bx0 || by1 <= by0 { return true }
+    let ix0 = std.f64.floor(bx0).to_i64()
+    let ix1 = std.f64.ceil(bx1).to_i64() - 1i64
+    let iy0 = std.f64.floor(by0).to_i64()
+    let iy1 = std.f64.ceil(by1).to_i64() - 1i64
+    let bw = (ix1 - ix0 + 1i64).to_u64()
+    let bh = (iy1 - iy0 + 1i64).to_u64()
+    if bw == 0u64 || bh == 0u64 { return true }
+    if bw > 256u64 || bh > 256u64 { return false }
+    let cx: [f64; 16] = [0.0; 16]
+    let cd: [i32; 16] = [0i32; 16]
+    let cov: [f64; 256] = [0.0; 256]
+    let x_left = ix0.to_f64()
+    let x_right = (ix1 + 1i64).to_f64()
+    let inv_s: f64 = 0.25
+    let py = iy0
+    while py <= iy1 {
+        for k in 0..bw { cov[k] = 0.0 }
+        for ss in 0..4u64 {
+            let yf = py.to_f64() + (ss.to_f64() + 0.5) * inv_s
+            let nc = 0u64
+            for i in 0..n {
+                let j = if i + 1u64 == n { 0u64 } else { i + 1u64 }
+                let y1 = ys[i]; let y2 = ys[j]
+                if (y1 <= yf && y2 > yf) || (y2 <= yf && y1 > yf) {
+                    let t = (yf - y1) / (y2 - y1)
+                    let x = xs[i] + (xs[j] - xs[i]) * t
+                    if x < x_left {
+                        // Track winding of left crossing via dir in cd slot - use span state below
+                    }
+                    // store all crossings, including left of viewport
+                    if nc < 16u64 {
+                        cx[nc] = x
+                        cd[nc] = if y2 > y1 { 1i32 } else { -1i32 }
+                        nc += 1u64
+                    }
+                }
+            }
+            if nc < 2u64 { continue }
+            // insertion sort crossings
+            let a: u64 = 1u64
+            while a < nc {
+                let kx = cx[a]; let kd = cd[a]
+                let b: i64 = a.to_i64() - 1i64
+                let idx = b
+                while idx >= 0i64 && cx[idx.to_u64()] > kx {
+                    cx[idx.to_u64() + 1u64] = cx[idx.to_u64()]
+                    cd[idx.to_u64() + 1u64] = cd[idx.to_u64()]
+                    idx -= 1i64
+                }
+                let pos = if idx < 0i64 { 0u64 } else { (idx + 1i64).to_u64() }
+                cx[pos] = kx; cd[pos] = kd
+                a += 1u64
+            }
+            let winding: i32 = 0
+            let inside: bool = false
+            let span_start: f64 = 0.0
+            for k in 0..nc {
+                winding += cd[k]
+                let now_in = if nonzero { winding != 0 } else { (winding & 1) != 0 }
+                if now_in != inside {
+                    if now_in { span_start = cx[k] }
+                    else {
+                        let xa = max_f64(span_start, x_left)
+                        let xb = min_f64(cx[k], x_right)
+                        if xb > xa {
+                            let pa = std.f64.floor(xa).to_i64()
+                            let pb = std.f64.ceil(xb).to_i64() - 1i64
+                            let mut_px = pa
+                            while mut_px <= pb {
+                                let pxf = mut_px.to_f64()
+                                let lo = max_f64(xa, pxf)
+                                let hi = min_f64(xb, pxf + 1.0)
+                                if hi > lo {
+                                    cov[(mut_px - ix0).to_u64()] += (hi - lo) * inv_s
+                                }
+                                mut_px += 1i64
+                            }
+                        }
+                    }
+                    inside = now_in
+                }
+            }
+        }
+        for k in 0..bw {
+            if cov[k] > 0.0 {
+                let cc = clamp01(cov[k]) * alpha
+                if cc > 0.0 {
+                    composite_pixel(mut c, (ix0 + k.to_i64()).to_u64(), py.to_u64(), color, cc, blend, mask)
+                }
+            }
+        }
+        py += 1i64
+    }
+    true
 }
