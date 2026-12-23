@@ -1,110 +1,141 @@
-# BloodPDF
+<p align="center">
+  <img src="assets/logo.svg" alt="BloodPDF" width="560">
+</p>
 
-Lector/rasterizador de PDF escrito en **Blood** (`0.0.19`), pensado como adaptador para
-[PDF arena](https://pdf-arena.com/). Lee un PDF, interpreta su contenido y dibuja páginas a PPM
-(`P6`) sin dependencias nativas obligatorias (usa `pkg/image` de Blood para JPEG).
+<p align="center">
+  Un lector de PDF escrito en <a href="https://blood-lang.org">Blood</a>.<br>
+  Abre el fichero, interpreta cada página y la dibuja píxel a píxel.
+</p>
 
-## Estado
+BloodPDF nació para competir en [PDF arena](https://pdf-arena.com/), donde los lectores se miden con
+PDFs pensados para tumbarlos. Es un único binario de 1,3 MB que en macOS solo enlaza con la librería
+del sistema.
 
-- **Conformidad de la arena: 56/56** pruebas del corpus `conforme.py`
-  (filtros Flate/ASCIIHex/ASCII85/RunLength/LZW/CCITT G3 y G4/DCT, espacios de color
-  Gray/RGB/CMYK/Indexed/Separation/DeviceN/Lab, sombreados 1–7, patrones teselados y de sombreado,
-  transparencia alfa/multiplicar/grupos/knockout/SMask, imágenes, fuentes Type3/TrueType/Type0/CFF(bbox)/
-  Type1(bbox)/estándar, CMaps embebidos, Identity-V, recorte de texto, capas OCG/OCMD, anotaciones /AP,
-  CropBox, cifrado RC4 y AES-128).
-- **Estabilidad:** 37/37 casos `aguanta` + fuzz 150/150; los 187 PDFs hostiles (incluido fuzz) terminan
-  limpios: 67 dibujan y 120 devuelven error controlado, sin cierres, cuelgues ni picos de memoria.
-- **Monstruos de la arena:** **16/16 sesiones `ok` y 0 errores** (fractal, gigapixel, abismo, malla,
-  infinito ×3, babel ×2, oráculo, firmamento, enigma, guiones, ovillo, cebolla y helipuerto).
-- **Monstruos reducidos:** variantes pequeñas de fractal, abismo, gigapixel, infinito, malla, babel,
-  oráculo, firmamento, enigma, guiones y cebolla se abren y dibujan.
+El logo también es suyo: la mitad derecha de la gota y las letras «pdf» son los píxeles que devuelve
+`bloodpdf` al dibujar [`assets/logo.pdf`](assets/logo.pdf) a 81 px de ancho.
 
-## Uso
+## Pruébalo
+
+Necesitas [Blood](https://github.com/anomalyco/blood) 0.0.19.
 
 ```sh
+git clone https://github.com/ikurotime/blood-pdf.git
+cd blood-pdf
 blood build -o bloodpdf
+./bloodpdf assets/logo.pdf 1000 /tmp/salida 1
+```
+
+El último comando dibuja la página 1 del logo, con el lado mayor a 1000 px, en `/tmp/salida_p1.ppm`.
+Por la salida estándar va contando lo que hace, un JSON por línea:
+
+```json
+{"paso":"motor","nombre":"BloodPDF","version":"0.1.0"}
+{"paso":"abrir","s":0.000044,"paginas":1}
+{"paso":"pagina","n":1,"s":0.001510,"pt":[810.000,180.000],"px":[1000,222]}
+```
+
+Para tus propios PDFs, pide las páginas que quieras de una vez:
+
+```sh
 ./bloodpdf fichero.pdf LADO_PX PREFIJO PAGINA [PAGINA...]
 ```
 
-Protocolo de adaptador de la arena (`medir/adaptadores/comun.h`):
+Si una página falla, su línea trae un campo `error` y el resto se dibuja igual.
 
-- Abre el PDF una vez, dibuja cada página pedida con el lado mayor a `LADO_PX` en
-  `PREFIJO_pN.ppm` (PPM binario `P6`).
-- Escribe una línea JSON por paso en `stdout`:
-  `motor`, `abrir`, `pagina` (con `n`, `s`, `pt`, `px`) o `pagina` con `error`.
+## Resultados en la arena
 
-Ejemplo:
+Medidos en local con el adaptador de la arena, en un Apple M3 Pro con 18 GB:
 
-```sh
-./bloodpdf /tmp/conforme-out/base_devicergb.pdf 1000 /tmp/salida 1
-# {"paso":"motor","nombre":"BloodPDF","version":"0.1.0"}
-# {"paso":"abrir","s":0.0005,"paginas":1}
-# {"paso":"pagina","n":1,"s":0.02,"pt":[200.000,200.000],"px":[1000,1000]}
-```
+| Prueba | Qué mide | Resultado |
+|---|---|---|
+| Conformidad | Funciones del estándar que dibuja bien | 56 de 56 |
+| Estabilidad | PDFs maliciosos que aguanta sin caerse | 37 de 37 |
+| Fuzzing | Ficheros corruptos al azar que aguanta | 150 de 150 |
+| Monstruos | Sesiones extremas que termina a tiempo | 16 de 16 |
 
-### Añadirlo a PDF arena
+La conformidad corresponde al corpus del 22 de diciembre de 2026. El día 23 la arena añadió doce
+pruebas, siete de ellas de JBIG2, que BloodPDF todavía no lee.
 
-En el repo de la arena, el binario compilado se copia a `lectores/bin/bloodpdf` y se añade
-`medir/contrincantes/bloodpdf.json`:
+Terminar no es ganar: en casi todos los monstruos hay lectores más rápidos. Los tiempos, la memoria y
+la comparación con el resto están en [BENCHMARKS.md](BENCHMARKS.md).
 
-```json
-{
-  "id": "bloodpdf",
-  "orden": 99,
-  "nota": "motor propio en Blood",
-  "autor": "tu-usuario",
-  "repo": "https://github.com/tu-usuario/blood-pdf",
-  "comando": "estandar"
-}
-```
+## Qué entiende
 
-La receta de compilación en `medir/arena.py` (`compilar()`) puede ser simplemente:
+- **Compresión:** Flate, LZW, RunLength, ASCIIHex, ASCII85, CCITT G3 y G4, y JPEG.
+- **Color:** Gray, RGB, CMYK, Lab, Indexed, Separation y DeviceN.
+- **Dibujo:** sombreados de los tipos 1 a 7, patrones, guiones, recortes, transparencia, modos de
+  fusión y máscaras suaves.
+- **Texto:** TrueType y Type0 con sus contornos reales, Type3 y CMaps embebidos.
+- **Documento:** capas opcionales, anotaciones con apariencia propia, CropBox y cifrado RC4 y AES-128.
 
-```python
-trabajos.append(('bloodpdf', ['sh', '-c',
-    'cd lectores/blood-pdf && blood build -o ../../bin/bloodpdf']))
-```
+## Qué le falta
 
-(Clonando antes este repo en `lectores/blood-pdf`, o usando una etiqueta fijada.)
+- **Tipografía fina:** las fuentes CFF, Type1 y las 14 estándar se dibujan como cajas, no como letras.
+  Un PDF que dependa de ellas no se podrá leer.
+- **Filtros:** JPEG 2000 (JPX) y JBIG2.
+- **Contraseñas:** no abre documentos que pidan contraseña de usuario.
+- **Transparencia:** los grupos no aislados con mezclas complejas pueden salir mal.
+- **Memoria:** `gigapixel`, una imagen de más de 6 GB sin comprimir, necesita unos 6 GB de RAM.
+- **Extracción de texto:** solo dibuja, no copia ni busca.
 
-## Arquitectura
+## Cómo está hecho
 
-| Fichero | Responsabilidad |
+Un PDF recorre el código en este orden:
+
+| Fichero | Qué hace |
 |---|---|
-| `main.blood` | CLI/adapter: argumentos, eventos JSON, lectura/escritura, PPM |
-| `pdfsrc/` | Copia vendorizada de `pkg/pdf` (MIT, Anomaly) con parser, xref, object streams y filtros; añade `security.blood` con handler estándar (RC4/AES-128) y descifrado de streams/strings |
-| `pdfutil.blood` | Acceso a objetos, filtros de stream (Flate, AHx, A85, RLE, LZW, CCITT, DCT passthrough) y predictores PNG/TIFF |
-| `ccitt.blood` | Decodificador CCITT G3 1-D y G4 (T.4/T.6) a bitmap 1-bit |
-| `func.blood` | Funciones PDF tipo 0/2/3/4 (calculadora PostScript con seno/coseno en grados), espacios de color y sombreados |
-| `fastfunc.blood` | Evaluadores rápidos verificados para funciones PostScript tipo 4: mapas iterados de Mandelbrot con/sin trampas (oráculo/firmamento) y redes de Feistel (enigma) con SIMD `i32x8`/`i16x16`, más fallback al intérprete general |
-| `raster.blood` | Matrices, caminos, aplanado de Bézier, cobertura por scanline (4 muestras verticales adaptativas y cobertura horizontal analítica), buckets por fila, rasterizado en bandas paralelas, trazos con inglete/bisel/redondo, guiones, composición alfa/blend ISO (incluye Multiply/Screen/Difference/Luminosity), clips por runs de fila y caché de texturas de Form XObject |
-| `interp.blood` | Intérprete de contenido: estado gráfico, `q/Q`, `cm`, colores, caminos, `Do` (Form/Image), `sh`, patrones, `gs`, texto/fuentes, marcado OCG/OCMD, anotaciones; tokenizador PDF rápido y cachés de fuentes/patrones/texturas |
-| `util.blood` | Formateo y utilidades |
+| [`main.blood`](main.blood) | Lee los argumentos, emite el JSON y escribe los PPM |
+| [`pdfsrc/`](pdfsrc) | Analiza el fichero: objetos, tablas xref, páginas y descifrado |
+| [`pdfutil.blood`](pdfutil.blood), [`ccitt.blood`](ccitt.blood) | Descomprimen los streams |
+| [`interp.blood`](interp.blood) | Ejecuta el contenido de la página: estado gráfico, texto, imágenes y capas |
+| [`func.blood`](func.blood), [`fastfunc.blood`](fastfunc.blood) | Evalúan funciones PDF, colores y sombreados; `fastfunc` acelera con SIMD las PostScript más pesadas |
+| [`raster.blood`](raster.blood) | Convierte los trazados en píxeles, en bandas paralelas, y compone la transparencia |
 
-## Tests
+`pdfsrc/` parte de `pkg/pdf`, el paquete de PDF de Blood, con el cifrado añadido. La única dependencia
+es `pkg/image`, también de Blood, para los JPEG.
+
+## Desarrollo
 
 ```sh
 blood check
 blood test
-blood lint main.blood util.blood raster.blood func.blood fastfunc.blood interp.blood pdfutil.blood ccitt.blood core_tests.blood pdfsrc/*.blood pdfsrc/parse/*.blood
 ```
 
-`blood lint` sin argumentos incluye avisos de la dependencia `pkg/image`; los ficheros propios lintan a 0.
+`blood lint` sin argumentos también revisa `pkg/image`. Para ver solo los avisos de este repo:
 
-## Limitaciones y siguientes pasos
+```sh
+blood lint *.blood pdfsrc/*.blood pdfsrc/parse/*.blood
+```
 
-- **Rendimiento:** las 16 sesiones de monstruos ya terminan dentro del límite oficial (`ok`), con
-  tiempos locales de ~0,03–15,9 s; `gigapixel` (inflado Flate de 6,4 GB), `enigma` (100 000 rondas
-  Feistel por píxel) y `malla` (18 M de triángulos) siguen siendo los más costosos. `gigapixel` usa
-  ~6 GB de RSS para mantener imagen + buffer inflado.
-- **Límites defensivos:** el parser admite ficheros de hasta 4 GB, xref de 8 M, streams descomprimidos
-  de hasta 1 GB (8 GB en imágenes grandes) y recorrido iterativo del árbol de páginas; la pila `q/Q`
-  se limita a 64 copias con tope de anidamiento para PDFs hostiles.
-- **Trazos:** guiones (`/D`, `d`) con fast path subpíxel, inglete/bisel/redondo; los trazos de longitud
-  cero con remate redondo y los rectángulos alineados tienen fast paths verificados.
-- **Fuentes:** TrueType embebido (simple y CID) se dibuja con contornos reales; CFF/Type1 y fuentes
-  estándar 14 usan de momento cajas basadas en `FontBBox`/métricas aproximadas (suficiente para las
-  pruebas de conformidad, no para tipografía fina). No hay extracción de texto.
-- **Semántica fina:** grupos de transparencia no aislados con mezclas complejas, cifrado con contraseña
-  de usuario, `/EncryptMetadata false` en todos los casos, shadings tipo 0 muestreados y algunos filtros
-  raros (JPX/JBIG2) quedan como trabajo futuro.
+<details>
+<summary><strong>Añadirlo a una copia local de PDF arena</strong></summary>
+
+<br>
+
+1. Clona este repo en `lectores/blood-pdf`, dentro del de la arena.
+2. Crea `medir/contrincantes/bloodpdf.json`:
+
+   ```json
+   {
+     "id": "bloodpdf",
+     "orden": 99,
+     "nota": "motor propio en Blood",
+     "autor": "ikurotime",
+     "repo": "https://github.com/ikurotime/blood-pdf",
+     "comando": "estandar"
+   }
+   ```
+
+3. Añade la receta a `compilar()`, en `medir/arena.py`:
+
+   ```python
+   trabajos.append(('bloodpdf', ['sh', '-c',
+       shlex.join(['cd', os.path.join(LECT, 'blood-pdf')]) + ' && ' +
+       shlex.join(['blood', 'build', '-o', os.path.join(BIN, 'bloodpdf')])]))
+   ```
+
+</details>
+
+## Licencia
+
+[MIT](LICENSE). `pdfsrc/` deriva de `pkg/pdf`, © 2026 Anomaly, también con licencia MIT.
