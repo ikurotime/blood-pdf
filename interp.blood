@@ -2972,6 +2972,32 @@ fn dot_add_raw(mut c: Canvas, mx: f64, my: f64, area: f64) {
     c.dot_cov[pi] += clamp01(area).to_f32()
 }
 
+@inline(always)
+@overflow(wrap)
+fn dot_fast_i64(src: [u8], start: u64) -> (i64, u64) {
+    let n = src.len()
+    let i = start
+    let neg = false
+    if i < n && src[i] == '-' { neg = true; i += 1u64 }
+    else if i < n && src[i] == '+' { i += 1u64 }
+    let d0 = i
+    let v: i64 = 0i64
+    let cnt: u64 = 0u64
+    while i < n {
+        let b = src[i]
+        if b >= '0' && b <= '9' {
+            if cnt >= 18u64 { return (0i64, start) }
+            v = v * 10i64 + (b - '0').to_i64()
+            i += 1u64
+            cnt += 1u64
+        } else { break }
+    }
+    if i == d0 { return (0i64, start) }
+    if i < n && (src[i] == '.' || src[i] == 'e' || src[i] == 'E') { return (0i64, start) }
+    if neg { v = -v }
+    (v, i)
+}
+
 fn try_fast_dot_ops(src: [u8], mut c: Canvas, st: GState, pos0: u64) -> (bool, u64) {
     if st.line_cap != 1u8 || st.blend != 0u8 || st.soft_mask.len() != 0u64 || c.knockout || st.dash.len() != 0u64 || st.stroke_alpha <= 0.0 { return (false, pos0) }
     let hw = std.f64.abs(st.line_width * st.ctm.scale_factor()) * 0.5
@@ -2993,6 +3019,56 @@ fn try_fast_dot_ops(src: [u8], mut c: Canvas, st: GState, pos0: u64) -> (bool, u
         if q >= n { break }
         let b = src[q]
         if !((b >= '0' && b <= '9') || b == '+' || b == '-' || b == '.') { break }
+        // Fast path for integer "x y m x2 y2 l S" needle marks.
+        if b == '-' || b == '+' || (b >= '0' && b <= '9') {
+            let (fx1, fa) = dot_fast_i64(src, q)
+            if fa > q {
+                let qa = skip_ws(src, fa)
+                if qa < n {
+                    let (fy1, fb) = dot_fast_i64(src, qa)
+                    if fb > qa {
+                        let qb = skip_ws(src, fb)
+                        if qb < n && src[qb] == 'm' && (qb + 1u64 >= n || is_delim(src[qb + 1u64])) {
+                            let qc = skip_ws(src, qb + 1u64)
+                            if qc < n {
+                                let (fx2, fc) = dot_fast_i64(src, qc)
+                                if fc > qc {
+                                    let qd = skip_ws(src, fc)
+                                    if qd < n {
+                                        let (fy2, fd) = dot_fast_i64(src, qd)
+                                        if fd > qd {
+                                            let qe = skip_ws(src, fd)
+                                            if qe < n && src[qe] == 'l' && (qe + 1u64 >= n || is_delim(src[qe + 1u64])) {
+                                                let qf = skip_ws(src, qe + 1u64)
+                                                if qf < n && src[qf] == 'S' && (qf + 1u64 >= n || is_delim(src[qf + 1u64])) {
+                                                    let x1 = fx1.to_f64(); let y1 = fy1.to_f64()
+                                                    let x2 = fx2.to_f64(); let y2 = fy2.to_f64()
+                                                    if x1 == x2 && y1 == y2 {
+                                                        let (sx, sy) = st.ctm.apply(x1, y1)
+                                                        let area = std.f64.PI * hw * hw
+                                                        if same_col { dot_add_raw(mut c, sx, sy, area) } else { dot_add(mut c, sx, sy, area, scol, salpha, 0u8) }
+                                                    } else {
+                                                        let (sx, sy) = st.ctm.apply(x1, y1)
+                                                        let (ex, ey) = st.ctm.apply(x2, y2)
+                                                        let len = std.f64.hypot(ex - sx, ey - sy)
+                                                        if len > 0.5 { break }
+                                                        let area = std.f64.PI * hw * hw + 2.0 * hw * len
+                                                        if same_col { dot_add_raw(mut c, (sx + ex) * 0.5, (sy + ey) * 0.5, area) } else { dot_add(mut c, (sx + ex) * 0.5, (sy + ey) * 0.5, area, scol, salpha, 0u8) }
+                                                    }
+                                                    p = qf + 1u64
+                                                    count += 1u64
+                                                    continue
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let (x1, p1) = parse_number_token(src, q)
         let q1 = skip_ws(src, p1)
         if q1 >= n { break }
@@ -5477,7 +5553,16 @@ fn bigstream_finish_row(mut s: BigImageStream, src: [u8]) {
         let tag = src[0]
         let bpp = std.num.max<u64>(s.ncomp, 1u64)
         if tag == 0u8 {
-            if rb > 0u64 { s.cur_row.copy_from_slice(0u64, src, 1u64, rb) }
+            let i = 0u64
+            while i + 32u64 <= rb {
+                let xv = std.simd.u8x32.load(src, 1u64 + i)
+                std.simd.u8x32.store(xv, mut s.cur_row, i)
+                i += 32u64
+            }
+            while i < rb {
+                s.cur_row[i] = src[1u64 + i]
+                i += 1u64
+            }
         } else if tag == 1u8 {
             if bpp == 3u64 {
                 s.cur_row[0u64] = src[1u64]
@@ -5516,21 +5601,37 @@ fn bigstream_finish_row(mut s: BigImageStream, src: [u8]) {
         } else if tag == 3u8 {
             if bpp == 3u64 {
                 let has_up = s.row_i > 0u64
-                let u0 = if has_up { s.prev_row[0u64].to_u32() } else { 0u32 }
-                let u1 = if has_up { s.prev_row[1u64].to_u32() } else { 0u32 }
-                let u2 = if has_up { s.prev_row[2u64].to_u32() } else { 0u32 }
-                s.cur_row[0u64] = ((src[1u64].to_u32() + (u0 >> 1u32)) & 255u32).to_u8()
-                s.cur_row[1u64] = ((src[2u64].to_u32() + (u1 >> 1u32)) & 255u32).to_u8()
-                s.cur_row[2u64] = ((src[3u64].to_u32() + (u2 >> 1u32)) & 255u32).to_u8()
-                let i = 3u64
-                while i < rb {
-                    let up0 = if has_up { s.prev_row[i].to_u32() } else { 0u32 }
-                    let up1 = if has_up { s.prev_row[i + 1u64].to_u32() } else { 0u32 }
-                    let up2 = if has_up { s.prev_row[i + 2u64].to_u32() } else { 0u32 }
-                    s.cur_row[i] = ((src[1u64 + i].to_u32() + ((s.cur_row[i - 3u64].to_u32() + up0) >> 1u32)) & 255u32).to_u8()
-                    s.cur_row[i + 1u64] = ((src[2u64 + i].to_u32() + ((s.cur_row[i - 2u64].to_u32() + up1) >> 1u32)) & 255u32).to_u8()
-                    s.cur_row[i + 2u64] = ((src[3u64 + i].to_u32() + ((s.cur_row[i - 1u64].to_u32() + up2) >> 1u32)) & 255u32).to_u8()
-                    i += 3u64
+                if has_up {
+                    s.cur_row[0u64] = ((src[1u64].to_u32() + (s.prev_row[0u64].to_u32() >> 1u32)) & 255u32).to_u8()
+                    s.cur_row[1u64] = ((src[2u64].to_u32() + (s.prev_row[1u64].to_u32() >> 1u32)) & 255u32).to_u8()
+                    s.cur_row[2u64] = ((src[3u64].to_u32() + (s.prev_row[2u64].to_u32() >> 1u32)) & 255u32).to_u8()
+                    let i = 3u64
+                    while i + 3u64 <= rb {
+                        let up0 = s.prev_row[i].to_u32()
+                        let up1 = s.prev_row[i + 1u64].to_u32()
+                        let up2 = s.prev_row[i + 2u64].to_u32()
+                        s.cur_row[i] = ((src[1u64 + i].to_u32() + ((s.cur_row[i - 3u64].to_u32() + up0) >> 1u32)) & 255u32).to_u8()
+                        s.cur_row[i + 1u64] = ((src[2u64 + i].to_u32() + ((s.cur_row[i - 2u64].to_u32() + up1) >> 1u32)) & 255u32).to_u8()
+                        s.cur_row[i + 2u64] = ((src[3u64 + i].to_u32() + ((s.cur_row[i - 1u64].to_u32() + up2) >> 1u32)) & 255u32).to_u8()
+                        i += 3u64
+                    }
+                    while i < rb {
+                        let up0 = s.prev_row[i].to_u32()
+                        let a0 = if i >= 3u64 { s.cur_row[i - 3u64].to_u32() } else { 0u32 }
+                        s.cur_row[i] = ((src[1u64 + i].to_u32() + ((a0 + up0) >> 1u32)) & 255u32).to_u8()
+                        i += 1u64
+                    }
+                } else {
+                    s.cur_row[0u64] = src[1u64]
+                    s.cur_row[1u64] = src[2u64]
+                    s.cur_row[2u64] = src[3u64]
+                    let i = 3u64
+                    while i + 3u64 <= rb {
+                        s.cur_row[i] = ((src[1u64 + i].to_u32() + (s.cur_row[i - 3u64].to_u32() >> 1u32)) & 255u32).to_u8()
+                        s.cur_row[i + 1u64] = ((src[2u64 + i].to_u32() + (s.cur_row[i - 2u64].to_u32() >> 1u32)) & 255u32).to_u8()
+                        s.cur_row[i + 2u64] = ((src[3u64 + i].to_u32() + (s.cur_row[i - 1u64].to_u32() >> 1u32)) & 255u32).to_u8()
+                        i += 3u64
+                    }
                 }
             } else {
                 let i = 0u64
@@ -5545,24 +5646,49 @@ fn bigstream_finish_row(mut s: BigImageStream, src: [u8]) {
         } else if tag == 4u8 {
             if bpp == 3u64 {
                 let has_up = s.row_i > 0u64
-                let i = 0u64
-                while i < rb {
-                    let up0 = if has_up { s.prev_row[i].to_u32() } else { 0u32 }
-                    let up1 = if has_up { s.prev_row[i + 1u64].to_u32() } else { 0u32 }
-                    let up2 = if has_up { s.prev_row[i + 2u64].to_u32() } else { 0u32 }
-                    let a0 = if i >= 3u64 { s.cur_row[i - 3u64].to_u32() } else { 0u32 }
-                    let a1 = if i >= 3u64 { s.cur_row[i - 2u64].to_u32() } else { 0u32 }
-                    let a2 = if i >= 3u64 { s.cur_row[i - 1u64].to_u32() } else { 0u32 }
-                    let c0 = if has_up && i >= 3u64 { s.prev_row[i - 3u64].to_u32() } else { 0u32 }
-                    let c1 = if has_up && i >= 3u64 { s.prev_row[i - 2u64].to_u32() } else { 0u32 }
-                    let c2 = if has_up && i >= 3u64 { s.prev_row[i - 1u64].to_u32() } else { 0u32 }
-                    let p0 = if i >= 3u64 || has_up { paeth_u32(a0, up0, c0) } else { 0u32 }
-                    let p1 = if i >= 3u64 || has_up { paeth_u32(a1, up1, c1) } else { 0u32 }
-                    let p2 = if i >= 3u64 || has_up { paeth_u32(a2, up2, c2) } else { 0u32 }
-                    s.cur_row[i] = ((src[1u64 + i].to_u32() + p0) & 255u32).to_u8()
-                    if i + 1u64 < rb { s.cur_row[i + 1u64] = ((src[2u64 + i].to_u32() + p1) & 255u32).to_u8() }
-                    if i + 2u64 < rb { s.cur_row[i + 2u64] = ((src[3u64 + i].to_u32() + p2) & 255u32).to_u8() }
-                    i += 3u64
+                if has_up {
+                    s.cur_row[0u64] = ((src[1u64].to_u32() + s.prev_row[0u64].to_u32()) & 255u32).to_u8()
+                    s.cur_row[1u64] = ((src[2u64].to_u32() + s.prev_row[1u64].to_u32()) & 255u32).to_u8()
+                    s.cur_row[2u64] = ((src[3u64].to_u32() + s.prev_row[2u64].to_u32()) & 255u32).to_u8()
+                    let i = 3u64
+                    while i + 3u64 <= rb {
+                        let up0 = s.prev_row[i].to_u32()
+                        let up1 = s.prev_row[i + 1u64].to_u32()
+                        let up2 = s.prev_row[i + 2u64].to_u32()
+                        let a0 = s.cur_row[i - 3u64].to_u32()
+                        let a1 = s.cur_row[i - 2u64].to_u32()
+                        let a2 = s.cur_row[i - 1u64].to_u32()
+                        let c0 = s.prev_row[i - 3u64].to_u32()
+                        let c1 = s.prev_row[i - 2u64].to_u32()
+                        let c2 = s.prev_row[i - 1u64].to_u32()
+                        s.cur_row[i] = ((src[1u64 + i].to_u32() + paeth_u32(a0, up0, c0)) & 255u32).to_u8()
+                        s.cur_row[i + 1u64] = ((src[2u64 + i].to_u32() + paeth_u32(a1, up1, c1)) & 255u32).to_u8()
+                        s.cur_row[i + 2u64] = ((src[3u64 + i].to_u32() + paeth_u32(a2, up2, c2)) & 255u32).to_u8()
+                        i += 3u64
+                    }
+                    while i < rb {
+                        let up0 = s.prev_row[i].to_u32()
+                        let a0 = if i >= 3u64 { s.cur_row[i - 3u64].to_u32() } else { 0u32 }
+                        let c0 = if i >= 3u64 { s.prev_row[i - 3u64].to_u32() } else { 0u32 }
+                        s.cur_row[i] = ((src[1u64 + i].to_u32() + paeth_u32(a0, up0, c0)) & 255u32).to_u8()
+                        i += 1u64
+                    }
+                } else {
+                    let i = 0u64
+                    while i + 3u64 <= rb {
+                        let a0 = if i >= 3u64 { s.cur_row[i - 3u64].to_u32() } else { 0u32 }
+                        let a1 = if i >= 3u64 { s.cur_row[i - 2u64].to_u32() } else { 0u32 }
+                        let a2 = if i >= 3u64 { s.cur_row[i - 1u64].to_u32() } else { 0u32 }
+                        s.cur_row[i] = ((src[1u64 + i].to_u32() + a0) & 255u32).to_u8()
+                        s.cur_row[i + 1u64] = ((src[2u64 + i].to_u32() + a1) & 255u32).to_u8()
+                        s.cur_row[i + 2u64] = ((src[3u64 + i].to_u32() + a2) & 255u32).to_u8()
+                        i += 3u64
+                    }
+                    while i < rb {
+                        let a0 = if i >= 3u64 { s.cur_row[i - 3u64].to_u32() } else { 0u32 }
+                        s.cur_row[i] = ((src[1u64 + i].to_u32() + a0) & 255u32).to_u8()
+                        i += 1u64
+                    }
                 }
             } else {
                 let i = 0u64
@@ -5831,7 +5957,6 @@ fn draw_image_stream_big(data: [u8], mut doc: pdf.Doc, dict: pdf.ObjId, stream_i
     let _ = hr
     let empty: Vec<u8> = []
     let body_len = data_len - 6u64
-    let crc: u32 = 0u32
     let total: u64 = 0u64
     let boff: u64 = 0u64
     while boff < body_len && s.ok {
@@ -5849,7 +5974,6 @@ fn draw_image_stream_big(data: [u8], mut doc: pdf.Doc, dict: pdf.ObjId, stream_i
         while true {
             if curp > 0u64 {
                 let sl = out[0..curp]
-                crc = std.hash.crc32_from(crc, sl)
                 total += curp
                 bigstream_feed(mut s, sl)
                 out.clear()
@@ -5878,7 +6002,6 @@ fn draw_image_stream_big(data: [u8], mut doc: pdf.Doc, dict: pdf.ObjId, stream_i
         let p = pr.1
         if p > 0u64 {
             let sl = out[0..p]
-            crc = std.hash.crc32_from(crc, sl)
             total += p
             bigstream_feed(mut s, sl)
             out.clear()
