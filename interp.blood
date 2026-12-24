@@ -2076,12 +2076,17 @@ fn paint_tiling_pattern(mut c: Canvas, data: [u8], mut doc: pdf.Doc, pat_id: pdf
     while row < cov.bh {
         let py_i = cov.y0 + row.to_i64()
         let rowbase = py_i.to_u64() * c.w
+        let xstart = cov.x0.to_f64() + 0.5
+        let ystart = py_i.to_f64() + 0.5
+        let ux0 = inv.a * xstart + inv.c * ystart + inv.e
+        let uy0 = inv.b * xstart + inv.d * ystart + inv.f
         let cc: u64 = 0
         while cc < cov.bw {
             let px_i = cov.x0 + cc.to_i64()
             let pc = cov.cov[row * cov.bw + cc]
             if pc > 0.0f32 {
-                let (ux, uy) = inv.apply(px_i.to_f64() + 0.5, py_i.to_f64() + 0.5)
+                let ux = ux0 + inv.a * cc.to_f64()
+                let uy = uy0 + inv.b * cc.to_f64()
                 let cx = std.f64.floor((ux - bx0) / cell_w)
                 let cy = std.f64.floor((uy - by0) / cell_h)
                 let lx = ux - cx * cell_w
@@ -2235,6 +2240,10 @@ fn render_soft_mask(data: [u8], mut doc: pdf.Doc, sm_dict: pdf.ObjId, st: GState
     if kind != "Luminosity" && kind != "Alpha" { return [] }
     let g_id = match dget(data, mut doc, sm_dict, "G")? { .Some(v) => v, .None => return [] }
     let mc = Canvas.new(c.w, c.h)
+    mc.sh_key = c.sh_key.clone()
+    if c.sh_rgb.len() == c.w * c.h * 3u64 {
+        mc.sh_rgb = c.sh_rgb.clone()
+    }
     // background /BC
     match dget(data, mut doc, sm_dict, "BC")? {
         .Some(v) => {
@@ -2551,8 +2560,20 @@ fn draw_form(data: [u8], mut doc: pdf.Doc, stream_id: pdf.ObjId, res: Resources,
 fn draw_shading_op(data: [u8], mut doc: pdf.Doc, res: Resources, name: str, st: GState, mut c: Canvas) needs { std.tasks.Tasks } fails { Error } {
     match res_shading(data, mut doc, res, name)? {
         .Some(sh_id) => {
+            let key = "${pdf.obj_key(sh_id)}:${std.f64.to_bits(st.ctm.a)}:${std.f64.to_bits(st.ctm.b)}:${std.f64.to_bits(st.ctm.c)}:${std.f64.to_bits(st.ctm.d)}:${std.f64.to_bits(st.ctm.e)}:${std.f64.to_bits(st.ctm.f)}:${c.w}:${c.h}"
+            if c.sh_key == key && c.sh_rgb.len() == c.w * c.h * 3u64 && c.opaque {
+                let di = c.w * c.h * 3u64
+                for k in 0..di { c.rgb[k] = c.sh_rgb[k] }
+                return
+            }
             let sh = parse_shading(data, mut doc, sh_id)?
             paint_shading_region(mut c, data, mut doc, sh, st.ctm, [], false, 0, 0, 0u64, 0u64, st.fill_alpha, st.blend, st.soft_mask.view_of())?
+            if sh.kind == 5u64 && st.fill_alpha >= 0.999999 && st.blend == 0u8 && st.soft_mask.len() == 0u64 && c.opaque {
+                c.sh_key = key
+                let rgb = Vec.filled(c.w * c.h * 3u64, 0u8)
+                for k in 0..(c.w * c.h * 3u64) { rgb[k] = c.rgb[k] }
+                c.sh_rgb = move rgb
+            }
         },
         .None => {}
     }
@@ -2926,6 +2947,20 @@ fn dot_add(mut c: Canvas, mx: f64, my: f64, area: f64, col: Color, alpha: f64, b
     c.dot_cov[pi] += clamp01(area).to_f32()
 }
 
+fn dot_add_raw(mut c: Canvas, mx: f64, my: f64, area: f64) {
+    let px = std.f64.floor(mx)
+    let py = std.f64.floor(my)
+    if px < 0.0 || py < 0.0 || px >= c.w.to_f64() || py >= c.h.to_f64() { return }
+    if c.dot_cov.len() == 0u64 {
+        c.dot_cov = Vec.filled(c.w * c.h, 0.0f32)
+    }
+    let pi = py.to_u64() * c.w + px.to_u64()
+    if c.dot_cov[pi] == 0.0f32 {
+        c.dot_active.push(pi.to_u32())
+    }
+    c.dot_cov[pi] += clamp01(area).to_f32()
+}
+
 fn try_fast_dot_ops(src: [u8], mut c: Canvas, st: GState, pos0: u64) -> (bool, u64) {
     if st.line_cap != 1u8 || st.blend != 0u8 || st.soft_mask.len() != 0u64 || c.knockout || st.dash.len() != 0u64 || st.stroke_alpha <= 0.0 { return (false, pos0) }
     let hw = std.f64.abs(st.line_width * st.ctm.scale_factor()) * 0.5
@@ -2935,6 +2970,10 @@ fn try_fast_dot_ops(src: [u8], mut c: Canvas, st: GState, pos0: u64) -> (bool, u
     let fcol = state_fill_color(st)
     let salpha = st.stroke_alpha
     let falpha = st.fill_alpha
+    let same_col = std.f64.to_bits(scol.r) == std.f64.to_bits(fcol.r)
+        && std.f64.to_bits(scol.g) == std.f64.to_bits(fcol.g)
+        && std.f64.to_bits(scol.b) == std.f64.to_bits(fcol.b)
+        && std.f64.to_bits(salpha) == std.f64.to_bits(falpha)
     let det = std.f64.abs(st.ctm.a * st.ctm.d - st.ctm.b * st.ctm.c)
     let p = pos0
     let count: u64 = 0u64
@@ -2969,7 +3008,7 @@ fn try_fast_dot_ops(src: [u8], mut c: Canvas, st: GState, pos0: u64) -> (bool, u
             let (mx, my) = st.ctm.apply(x1 + w1 * 0.5, y1 + h1 * 0.5)
             let area = std.f64.abs(w1 * h1) * det
             if area <= 0.0 || (mx < -1.0 || my < -1.0 || mx > c.w.to_f64() + 1.0 || my > c.h.to_f64() + 1.0) { break }
-            dot_add(mut c, mx, my, area, fcol, falpha, 0u8)
+            if same_col { dot_add_raw(mut c, mx, my, area) } else { dot_add(mut c, mx, my, area, fcol, falpha, 0u8) }
             p = q5 + 1u64
             count += 1u64
             continue
@@ -3028,18 +3067,24 @@ fn try_fast_dot_ops(src: [u8], mut c: Canvas, st: GState, pos0: u64) -> (bool, u
             let mx = (ax0 + ax1 + ax2 + ax3 + ax4) / 5.0
             let my = (ay0 + ay1 + ay2 + ay3 + ay4) / 5.0
             if area <= 0.0 || mx < -1.0 || my < -1.0 || mx > c.w.to_f64() + 1.0 || my > c.h.to_f64() + 1.0 { break }
-            dot_add(mut c, mx, my, area, fcol, falpha, 0u8)
+            if same_col { dot_add_raw(mut c, mx, my, area) } else { dot_add(mut c, mx, my, area, fcol, falpha, 0u8) }
             p = qf2 + 1u64
             count += 1u64
             continue
         }
         if b6 != 'S' || (q6 + 1u64 < n && !is_delim(src[q6 + 1u64])) { break }
-        let (sx, sy) = st.ctm.apply(x1, y1)
-        let (ex, ey) = st.ctm.apply(x2, y2)
-        let len = std.f64.hypot(ex - sx, ey - sy)
-        if len > 0.5 { break }
-        let area = std.f64.PI * hw * hw + 2.0 * hw * len
-        dot_add(mut c, (sx + ex) * 0.5, (sy + ey) * 0.5, area, scol, salpha, 0u8)
+        if x1 == x2 && y1 == y2 {
+            let (sx, sy) = st.ctm.apply(x1, y1)
+            let area = std.f64.PI * hw * hw
+            if same_col { dot_add_raw(mut c, sx, sy, area) } else { dot_add(mut c, sx, sy, area, scol, salpha, 0u8) }
+        } else {
+            let (sx, sy) = st.ctm.apply(x1, y1)
+            let (ex, ey) = st.ctm.apply(x2, y2)
+            let len = std.f64.hypot(ex - sx, ey - sy)
+            if len > 0.5 { break }
+            let area = std.f64.PI * hw * hw + 2.0 * hw * len
+            if same_col { dot_add_raw(mut c, (sx + ex) * 0.5, (sy + ey) * 0.5, area) } else { dot_add(mut c, (sx + ex) * 0.5, (sy + ey) * 0.5, area, scol, salpha, 0u8) }
+        }
         p = q6 + 1u64
         count += 1u64
     }
@@ -3823,7 +3868,12 @@ fn clip_geom_from_path(path: Path, ctm: Matrix) -> Option<ClipGeom> {
         pts[2u64 * i] = xs[i]
         pts[2u64 * i + 1u64] = ys[i]
     }
-    .Some(ClipGeom { kind: 1u8, cx: 0.0, cy: 0.0, cr: 0.0, npts: n, pts: pts })
+    let miny = ys[0]; let maxy = ys[0]
+    for i in 1..n {
+        if ys[i] < miny { miny = ys[i] }
+        if ys[i] > maxy { maxy = ys[i] }
+    }
+    .Some(ClipGeom { kind: 1u8, cx: miny, cy: maxy, cr: 0.0, npts: n, pts: pts })
 }
 
 fn clip_row_interval_add(mut ar: [f32], mut ag: [f32], mut ab: [f32], xa: f64, xb: f64, r: f64, g: f64, b: f64, w: u64) {
@@ -3889,6 +3939,33 @@ fn fast_clip_sequence_render(mut c: Canvas, clips: [ClipRec]) needs { std.tasks.
             for k in 0..nclips {
                 if active.len() == 0u64 { break }
                 let rec = clips[k]
+                if rec.kind == 0u8 && active.len() == 1u64 {
+                    let dy = yf - rec.cy
+                    if std.f64.abs(dy) >= rec.cr {
+                        let sp = active[0]
+                        clip_row_interval_add(mut ar, mut ag, mut ab, sp.0, sp.1, cur_r, cur_g, cur_b, w)
+                        active.clear()
+                        break
+                    }
+                    let dx = std.f64.sqrt(rec.cr * rec.cr - dy * dy)
+                    let cl = rec.cx - dx; let crx = rec.cx + dx
+                    let sp = active[0]
+                    let nl = max_f64(sp.0, cl); let nr = min_f64(sp.1, crx)
+                    if nr <= nl {
+                        clip_row_interval_add(mut ar, mut ag, mut ab, sp.0, sp.1, cur_r, cur_g, cur_b, w)
+                        active.clear()
+                        break
+                    }
+                    if nl > sp.0 {
+                        clip_row_interval_add(mut ar, mut ag, mut ab, sp.0, nl, cur_r, cur_g, cur_b, w)
+                    }
+                    if nr < sp.1 {
+                        clip_row_interval_add(mut ar, mut ag, mut ab, nr, sp.1, cur_r, cur_g, cur_b, w)
+                    }
+                    active[0] = (nl, nr)
+                    cur_r = rec.col_r; cur_g = rec.col_g; cur_b = rec.col_b
+                    continue
+                }
                 clip_spans.clear()
                 if rec.kind == 0u8 {
                     let dy = yf - rec.cy
@@ -3896,6 +3973,8 @@ fn fast_clip_sequence_render(mut c: Canvas, clips: [ClipRec]) needs { std.tasks.
                         let dx = std.f64.sqrt(rec.cr * rec.cr - dy * dy)
                         clip_spans.push((rec.cx - dx, rec.cx + dx))
                     }
+                } else if yf < rec.cx || yf > rec.cy {
+                    // no intersection with this polygon's y range
                 } else {
                     let np = rec.npts
                     let nc: u64 = 0u64

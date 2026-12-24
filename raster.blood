@@ -1115,7 +1115,9 @@ pub struct Canvas {
     pub dot_b: f64,
     pub dot_alpha: f64,
     pub dot_blend: u8,
-    pub dot_area: f64
+    pub dot_area: f64,
+    pub sh_key: str,
+    pub sh_rgb: Vec<u8>
 }
 
 pub fn Canvas.new(w: u64, h: u64) -> Canvas {
@@ -1125,7 +1127,7 @@ pub fn Canvas.new(w: u64, h: u64) -> Canvas {
     let a: Vec<u8> = Vec.filled(n, 255u8)
     let active: Vec<u32> = Vec.with_capacity(n)
     for i in 0..n { active.push(i.to_u32()) }
-    Canvas { w: w, h: h, rgb: move rgb, clip: move clip, a: move a, knockout: false, opaque: true, clip_x0: 0u64, clip_y0: 0u64, clip_x1: w, clip_y1: h, clip_active: move active, pat_cache: Map.new<str, Tile>(), form_cache: Map.new<str, FormTex>(), dot_cov: [], dot_active: [], dot_open: false, dot_r: 0.0, dot_g: 0.0, dot_b: 0.0, dot_alpha: 1.0, dot_blend: 0u8, dot_area: 0.0 }
+    Canvas { w: w, h: h, rgb: move rgb, clip: move clip, a: move a, knockout: false, opaque: true, clip_x0: 0u64, clip_y0: 0u64, clip_x1: w, clip_y1: h, clip_active: move active, pat_cache: Map.new<str, Tile>(), form_cache: Map.new<str, FormTex>(), dot_cov: [], dot_active: [], dot_open: false, dot_r: 0.0, dot_g: 0.0, dot_b: 0.0, dot_alpha: 1.0, dot_blend: 0u8, dot_area: 0.0, sh_key: "", sh_rgb: [] }
 }
 
 pub fn Canvas.new_transparent(w: u64, h: u64) -> Canvas {
@@ -1135,7 +1137,7 @@ pub fn Canvas.new_transparent(w: u64, h: u64) -> Canvas {
     let a: Vec<u8> = Vec.filled(n, 0u8)
     let active: Vec<u32> = Vec.with_capacity(n)
     for i in 0..n { active.push(i.to_u32()) }
-    Canvas { w: w, h: h, rgb: move rgb, clip: move clip, a: move a, knockout: false, opaque: false, clip_x0: 0u64, clip_y0: 0u64, clip_x1: w, clip_y1: h, clip_active: move active, pat_cache: Map.new<str, Tile>(), form_cache: Map.new<str, FormTex>(), dot_cov: [], dot_active: [], dot_open: false, dot_r: 0.0, dot_g: 0.0, dot_b: 0.0, dot_alpha: 1.0, dot_blend: 0u8, dot_area: 0.0 }
+    Canvas { w: w, h: h, rgb: move rgb, clip: move clip, a: move a, knockout: false, opaque: false, clip_x0: 0u64, clip_y0: 0u64, clip_x1: w, clip_y1: h, clip_active: move active, pat_cache: Map.new<str, Tile>(), form_cache: Map.new<str, FormTex>(), dot_cov: [], dot_active: [], dot_open: false, dot_r: 0.0, dot_g: 0.0, dot_b: 0.0, dot_alpha: 1.0, dot_blend: 0u8, dot_area: 0.0, sh_key: "", sh_rgb: [] }
 }
 
 fn blend_channel(mode: u8, s: f64, d: f64) -> f64 {
