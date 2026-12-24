@@ -1,0 +1,1955 @@
+/// JBIG2 decoder (ITU-T T.88): arithmetic generic/refinement regions, page/stripes,
+/// symbol dictionaries, text regions and halftone regions.
+namespace bloodpdf
+
+const JB_QE: [u32; 47] = [0x5601u32, 0x3401u32, 0x1801u32, 0x0ac1u32, 0x0521u32, 0x0221u32, 0x5601u32, 0x5401u32, 0x4801u32, 0x3801u32, 0x3001u32, 0x2401u32, 0x1c01u32, 0x1601u32, 0x5601u32, 0x5401u32, 0x5101u32, 0x4801u32, 0x3801u32, 0x3401u32, 0x3001u32, 0x2801u32, 0x2401u32, 0x2201u32, 0x1c01u32, 0x1801u32, 0x1601u32, 0x1401u32, 0x1201u32, 0x1101u32, 0x0ac1u32, 0x09c1u32, 0x08a1u32, 0x0521u32, 0x0441u32, 0x02a1u32, 0x0221u32, 0x0141u32, 0x0111u32, 0x0085u32, 0x0049u32, 0x0025u32, 0x0015u32, 0x0009u32, 0x0005u32, 0x0001u32, 0x5601u32]
+const JB_NMPS: [u8; 47] = [1u8, 2u8, 3u8, 4u8, 5u8, 38u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 29u8, 15u8, 16u8, 17u8, 18u8, 19u8, 20u8, 21u8, 22u8, 23u8, 24u8, 25u8, 26u8, 27u8, 28u8, 29u8, 30u8, 31u8, 32u8, 33u8, 34u8, 35u8, 36u8, 37u8, 38u8, 39u8, 40u8, 41u8, 42u8, 43u8, 44u8, 45u8, 45u8, 46u8]
+const JB_NLPS: [u8; 47] = [1u8, 6u8, 9u8, 12u8, 29u8, 33u8, 6u8, 14u8, 14u8, 14u8, 17u8, 18u8, 20u8, 21u8, 14u8, 14u8, 15u8, 16u8, 17u8, 18u8, 19u8, 19u8, 20u8, 21u8, 22u8, 23u8, 24u8, 25u8, 26u8, 27u8, 28u8, 29u8, 30u8, 31u8, 32u8, 33u8, 34u8, 35u8, 36u8, 37u8, 38u8, 39u8, 40u8, 41u8, 42u8, 43u8, 46u8]
+const JB_SW: [u8; 47] = [1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+
+const JB_C_GB: u64 = 0u64
+const JB_C_GR: u64 = 1u64
+const JB_C_IADH: u64 = 2u64
+const JB_C_IADW: u64 = 3u64
+const JB_C_IAAI: u64 = 4u64
+const JB_C_IARDX: u64 = 5u64
+const JB_C_IARDY: u64 = 6u64
+const JB_C_IAEX: u64 = 7u64
+const JB_C_IAID: u64 = 8u64
+const JB_C_IADT: u64 = 9u64
+const JB_C_IAFS: u64 = 10u64
+const JB_C_IAIT: u64 = 11u64
+const JB_C_IADS: u64 = 12u64
+const JB_C_IARI: u64 = 13u64
+const JB_C_IARDW: u64 = 14u64
+const JB_C_IARDH: u64 = 15u64
+
+struct JCtx {
+    arr: Vec<Vec<u8>>,
+}
+
+fn jctx_new() -> JCtx {
+    let a: Vec<Vec<u8>> = Vec.with_capacity(16)
+    let empty: Vec<u8> = []
+    for _ in 0..16u64 { a.push(empty.clone()) }
+    JCtx { arr: a }
+}
+
+fn jctx_take(mut c: JCtx, id: u64) -> Vec<u8> {
+    let cur = std.mem.replace<Vec<u8>>(mut c.arr[id], [])
+    if cur.len() == 0u64 { Vec.filled(65536u64, 0u8) } else { cur }
+}
+
+fn jctx_take_sized(mut c: JCtx, id: u64, size: u64) -> Vec<u8> {
+    let cur = std.mem.replace<Vec<u8>>(mut c.arr[id], [])
+    if cur.len() == 0u64 { Vec.filled(size, 0u8) } else { cur }
+}
+
+fn jctx_put(mut c: JCtx, id: u64, move v: Vec<u8>) {
+    c.arr[id] = move v
+}
+
+struct JArith {
+    d: Vec<u8>,
+    bp: u64,
+    end: u64,
+    chigh: u32,
+    clow: u32,
+    ct: u32,
+    a: u32,
+}
+
+fn jb_u8(d: [u8], i: u64) -> u64 {
+    if i < d.len() { d[i].to_u64() } else { 0u64 }
+}
+
+fn jb_u16(d: [u8], i: u64) -> u64 {
+    jb_u8(d, i) * 256u64 + jb_u8(d, i + 1u64)
+}
+
+fn jb_i8(d: [u8], i: u64) -> i64 {
+    let v = jb_u8(d, i)
+    if v >= 128u64 { v.to_i64() - 256i64 } else { v.to_i64() }
+}
+
+fn jb_u32(d: [u8], i: u64) -> u64 {
+    jb_u8(d, i) * 16777216u64 + jb_u8(d, i + 1u64) * 65536u64 + jb_u8(d, i + 2u64) * 256u64 + jb_u8(d, i + 3u64)
+}
+
+fn jb_i32(d: [u8], i: u64) -> i64 {
+    let v = jb_u32(d, i)
+    if v >= 2147483648u64 { v.to_i64() - 4294967296i64 } else { v.to_i64() }
+}
+
+fn jarith_new(src: [u8]) -> JArith {
+    let d: Vec<u8> = Vec.with_capacity(src.len())
+    d.push_bytes(src)
+    let end = d.len()
+    let a = JArith { d: d, bp: 0u64, end: end, chigh: jb_u8(src, 0u64).to_u32(), clow: 0u32, ct: 0u32, a: 0u32 }
+    let a = a
+    jarith_byte_in(mut a)
+    a.chigh = ((a.chigh << 7u32) & 0xffffu32) | ((a.clow >> 9u32) & 0x7fu32)
+    a.clow = (a.clow << 7u32) & 0xffffu32
+    a.ct -= 7u32
+    a.a = 0x8000u32
+    a
+}
+
+fn jarith_byte_in(mut ar: JArith) {
+    let b0 = if ar.bp < ar.end { ar.d[ar.bp].to_u32() } else { 0u32 }
+    if b0 == 0xffu32 {
+        let b1 = if ar.bp + 1u64 < ar.end { ar.d[ar.bp + 1u64].to_u32() } else { 0u32 }
+        if b1 > 0x8fu32 {
+            ar.clow += 0xff00u32
+            ar.ct = 8u32
+        } else {
+            ar.bp += 1u64
+            let v = if ar.bp < ar.end { ar.d[ar.bp].to_u32() } else { 0u32 }
+            ar.clow += v << 9u32
+            ar.ct = 7u32
+        }
+    } else {
+        ar.bp += 1u64
+        let v = if ar.bp < ar.end { ar.d[ar.bp].to_u32() } else { 0xff00u32 }
+        ar.clow += v << 8u32
+        ar.ct = 8u32
+    }
+    if ar.clow > 0xffffu32 {
+        ar.chigh += ar.clow >> 16u32
+        ar.clow &= 0xffffu32
+    }
+}
+
+fn jarith_read_bit(mut ar: JArith, mut ctx: Vec<u8>, pos0: u64) -> u32 {
+    let pos = if pos0 < ctx.len() { pos0 } else { pos0 & (ctx.len() - 1u64) }
+    let packed = ctx[pos].to_u64()
+    let mut_idx = packed >> 1u64
+    let mut_mps = (packed & 1u64).to_u32()
+    let qe = JB_QE[mut_idx]
+    let mut_a = ar.a - qe
+    let mut_d: u32 = 0u32
+    if ar.chigh < qe {
+        if mut_a < qe {
+            mut_a = qe
+            mut_d = mut_mps
+            mut_idx = JB_NMPS[mut_idx].to_u64()
+        } else {
+            mut_a = qe
+            mut_d = 1u32 ^ mut_mps
+            if JB_SW[mut_idx] == 1u8 { mut_mps = mut_d }
+            mut_idx = JB_NLPS[mut_idx].to_u64()
+        }
+    } else {
+        ar.chigh -= qe
+        if (mut_a & 0x8000u32) != 0u32 {
+            ar.a = mut_a
+            return mut_mps
+        }
+        if mut_a < qe {
+            mut_d = 1u32 ^ mut_mps
+            if JB_SW[mut_idx] == 1u8 { mut_mps = mut_d }
+            mut_idx = JB_NLPS[mut_idx].to_u64()
+        } else {
+            mut_d = mut_mps
+            mut_idx = JB_NMPS[mut_idx].to_u64()
+        }
+    }
+    while true {
+        if ar.ct == 0u32 { jarith_byte_in(mut ar) }
+        mut_a <<= 1u32
+        ar.chigh = ((ar.chigh << 1u32) & 0xffffu32) | ((ar.clow >> 15u32) & 1u32)
+        ar.clow = (ar.clow << 1u32) & 0xffffu32
+        ar.ct -= 1u32
+        if (mut_a & 0x8000u32) != 0u32 { break }
+    }
+    ar.a = mut_a
+    ctx[pos] = ((mut_idx << 1u64) | mut_mps.to_u64()).to_u8()
+    mut_d
+}
+
+fn jb_read_bits(mut ar: JArith, mut ctx: Vec<u8>, prev0: u64, length: u64) -> (u64, u64) {
+    let v: u64 = 0u64
+    let prev = prev0
+    for _ in 0..length {
+        let bit = jarith_read_bit(mut ar, mut ctx, prev).to_u64()
+        if prev < 256u64 { prev = (prev << 1u64) | bit } else { prev = (((prev << 1u64) | bit) & 511u64) | 256u64 }
+        v = (v << 1u64) | bit
+    }
+    (v, prev)
+}
+
+fn jb_decode_integer(mut cache: JCtx, id: u64, mut ar: JArith) -> Option<i64> {
+    let ctx = jctx_take(mut cache, id)
+    let (sign, prev1) = jb_read_bits(mut ar, mut ctx, 1u64, 1u64)
+    let prev = prev1
+    let (b1, p2) = jb_read_bits(mut ar, mut ctx, prev, 1u64); prev = p2
+    let value: u64 = 0u64
+    if b1 == 0u64 {
+        let (v, _) = jb_read_bits(mut ar, mut ctx, prev, 2u64); value = v
+    } else {
+        let (b2, p3) = jb_read_bits(mut ar, mut ctx, prev, 1u64); prev = p3
+        if b2 == 0u64 {
+            let (v, _) = jb_read_bits(mut ar, mut ctx, prev, 4u64); value = v + 4u64
+        } else {
+            let (b3, p4) = jb_read_bits(mut ar, mut ctx, prev, 1u64); prev = p4
+            if b3 == 0u64 {
+                let (v, _) = jb_read_bits(mut ar, mut ctx, prev, 6u64); value = v + 20u64
+            } else {
+                let (b4, p5) = jb_read_bits(mut ar, mut ctx, prev, 1u64); prev = p5
+                if b4 == 0u64 {
+                    let (v, _) = jb_read_bits(mut ar, mut ctx, prev, 8u64); value = v + 84u64
+                } else {
+                    let (b5, p6) = jb_read_bits(mut ar, mut ctx, prev, 1u64); prev = p6
+                    if b5 == 0u64 {
+                        let (v, _) = jb_read_bits(mut ar, mut ctx, prev, 12u64); value = v + 340u64
+                    } else {
+                        let (v, _) = jb_read_bits(mut ar, mut ctx, prev, 32u64); value = v + 4436u64
+                    }
+                }
+            }
+        }
+    }
+    jctx_put(mut cache, id, move ctx)
+    if sign == 0u64 { .Some(value.to_i64()) }
+    else if value > 0u64 { .Some(-value.to_i64()) }
+    else { .None }
+}
+
+fn jb_decode_iaid(mut cache: JCtx, mut ar: JArith, code_len: u64) -> u64 {
+    let csize = if code_len < 20u64 { 1u64 << (code_len + 1u64).to_u32() } else { 1048576u64 }
+    let ctx = jctx_take_sized(mut cache, JB_C_IAID, csize)
+    let prev: u64 = 1u64
+    for _ in 0..code_len {
+        let bit = jarith_read_bit(mut ar, mut ctx, prev).to_u64()
+        prev = (prev << 1u64) | bit
+    }
+    jctx_put(mut cache, JB_C_IAID, move ctx)
+    if code_len < 31u64 { prev & ((1u64 << code_len.to_u32()) - 1u64) } else { prev & 2147483647u64 }
+}
+
+struct JBitmap {
+    w: u64,
+    h: u64,
+    d: Vec<u8>,
+}
+
+fn jbm_new(w: u64, h: u64) -> JBitmap {
+    JBitmap { w: w, h: h, d: Vec.filled(w * h, 0u8) }
+}
+
+fn jbm_new_fill(w: u64, h: u64, v: u8) -> JBitmap {
+    JBitmap { w: w, h: h, d: Vec.filled(w * h, v) }
+}
+
+fn jbm_get(bm: JBitmap, x: i64, y: i64) -> u8 {
+    if x < 0i64 || y < 0i64 || x.to_u64() >= bm.w || y.to_u64() >= bm.h { return 0u8 }
+    bm.d[y.to_u64() * bm.w + x.to_u64()]
+}
+
+fn jbm_get_u(bm: JBitmap, x: u64, y: u64) -> u8 {
+    if x >= bm.w || y >= bm.h { return 0u8 }
+    bm.d[y * bm.w + x]
+}
+
+fn jb_template_points(template_index: u64, at: [(i64, i64)]) -> Vec<(i64, i64)> {
+    let pts: Vec<(i64, i64)> = Vec.with_capacity(16)
+    if template_index == 0u64 {
+        pts.push((-1i64, -2i64)); pts.push((0i64, -2i64)); pts.push((1i64, -2i64))
+        pts.push((-2i64, -1i64)); pts.push((-1i64, -1i64)); pts.push((0i64, -1i64)); pts.push((1i64, -1i64)); pts.push((2i64, -1i64))
+        pts.push((-4i64, 0i64)); pts.push((-3i64, 0i64)); pts.push((-2i64, 0i64)); pts.push((-1i64, 0i64))
+    } else if template_index == 1u64 {
+        pts.push((-1i64, -2i64)); pts.push((0i64, -2i64)); pts.push((1i64, -2i64)); pts.push((2i64, -2i64))
+        pts.push((-2i64, -1i64)); pts.push((-1i64, -1i64)); pts.push((0i64, -1i64)); pts.push((1i64, -1i64)); pts.push((2i64, -1i64))
+        pts.push((-3i64, 0i64)); pts.push((-2i64, 0i64)); pts.push((-1i64, 0i64))
+    } else if template_index == 2u64 {
+        pts.push((-1i64, -2i64)); pts.push((0i64, -2i64)); pts.push((1i64, -2i64))
+        pts.push((-2i64, -1i64)); pts.push((-1i64, -1i64)); pts.push((0i64, -1i64)); pts.push((1i64, -1i64))
+        pts.push((-2i64, 0i64)); pts.push((-1i64, 0i64))
+    } else {
+        pts.push((-3i64, -1i64)); pts.push((-2i64, -1i64)); pts.push((-1i64, -1i64)); pts.push((0i64, -1i64)); pts.push((1i64, -1i64))
+        pts.push((-4i64, 0i64)); pts.push((-3i64, 0i64)); pts.push((-2i64, 0i64)); pts.push((-1i64, 0i64))
+    }
+    for p in at { pts.push(p) }
+    pts
+}
+
+fn jb_sort_points(move pts: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
+    let n = pts.len()
+    for i in 1..n {
+        let key = pts[i]
+        let mut_j: i64 = i.to_i64() - 1i64
+        while mut_j >= 0i64 {
+            let j = mut_j.to_u64()
+            let cur = pts[j]
+            if cur.1 > key.1 || (cur.1 == key.1 && cur.0 > key.0) {
+                pts[j + 1u64] = cur
+                mut_j -= 1i64
+            } else { break }
+        }
+        pts[(mut_j + 1i64).to_u64()] = key
+    }
+    pts
+}
+
+fn jb_decode_bitmap(mmr: bool, width: u64, height: u64, template_index: u64, prediction: bool,
+    skip: Option<JBitmap>, at: Vec<(i64, i64)>, mut cache: JCtx, mut ar: JArith) -> Option<JBitmap> {
+    if width == 0u64 || height == 0u64 { return .Some(jbm_new(width, height)) }
+    if mmr {
+        let raw = ar.d.clone()
+        let res = ccitt_decode_bits_big(raw, 0u64, -1i64, width, height, true, false, false) catch { Error.Bad { .. } => return .None, Error.Pdf { .. } => return .None }
+        let bytes = res.0
+        let row_bytes = (width + 7u64) / 8u64
+        let bm = jbm_new(width, height)
+        for y in 0..height {
+            for x in 0..width {
+                let bi = y * row_bytes + x / 8u64
+                let sh = 7u64 - (x % 8u64)
+                if bi < bytes.len() && ((bytes[bi].to_u64() >> sh) & 1u64) != 0u64 {
+                    bm.d[y * width + x] = 1u8
+                }
+            }
+        }
+        return .Some(bm)
+    }
+    let raw_pts = jb_template_points(template_index, at)
+    let pts = jb_sort_points(move raw_pts)
+    let tlen = pts.len()
+    let bm = jbm_new(width, height)
+    let ctx = jctx_take(mut cache, JB_C_GB)
+    let mut_l = if template_index == 0u64 { 0x9b25u32 } else if template_index == 1u64 { 0x0795u32 } else if template_index == 2u64 { 0x00e5u32 } else { 0x0195u32 }
+    let ltp: u32 = 0u32
+    for y in 0..height {
+        if prediction {
+            let s = jarith_read_bit(mut ar, mut ctx, mut_l.to_u64())
+            ltp ^= s
+            if ltp != 0u32 {
+                if y > 0u64 {
+                    let prev_off = (y - 1u64) * width
+                    for x in 0..width { bm.d[y * width + x] = bm.d[prev_off + x] }
+                }
+                continue
+            }
+        }
+        for x in 0..width {
+            if skip is .Some(sk) {
+                let skv = sk
+                if jbm_get_u(skv, x, y) != 0u8 {
+                    bm.d[y * width + x] = 0u8
+                    continue
+                }
+            }
+            let mut_label: u64 = 0u64
+            for k in 0..tlen {
+                let tx = pts[k].0
+                let ty = pts[k].1
+                let j0 = x.to_i64() + tx
+                let i0 = y.to_i64() + ty
+                let bit: u64 = if j0 >= 0i64 && j0 < width.to_i64() && i0 >= 0i64 && i0 < height.to_i64() {
+                    bm.d[i0.to_u64() * width + j0.to_u64()].to_u64()
+                } else { 0u64 }
+                mut_label = (mut_label << 1u64) | bit
+            }
+            let px = jarith_read_bit(mut ar, mut ctx, mut_label)
+            bm.d[y * width + x] = px.to_u8()
+        }
+    }
+    jctx_put(mut cache, JB_C_GB, move ctx)
+    .Some(bm)
+}
+
+fn jb_decode_refinement(width: u64, height: u64, template_index: u64, ref_bm: JBitmap, offset_x: i64, offset_y: i64,
+    prediction: bool, at: Vec<(i64, i64)>, mut cache: JCtx, mut ar: JArith) -> JBitmap {
+
+    let cpts: Vec<(i64, i64)> = Vec.with_capacity(8)
+    let rpts: Vec<(i64, i64)> = Vec.with_capacity(16)
+    if template_index == 0u64 {
+        cpts.push((0i64, -1i64)); cpts.push((1i64, -1i64)); cpts.push((-1i64, 0i64))
+        if at.len() >= 1u64 { cpts.push(at[0]) }
+        rpts.push((0i64, -1i64)); rpts.push((1i64, -1i64)); rpts.push((-1i64, 0i64)); rpts.push((0i64, 0i64))
+        rpts.push((1i64, 0i64)); rpts.push((-1i64, 1i64)); rpts.push((0i64, 1i64)); rpts.push((1i64, 1i64))
+        if at.len() >= 2u64 { rpts.push(at[1]) }
+    } else {
+        cpts.push((-1i64, -1i64)); cpts.push((0i64, -1i64)); cpts.push((1i64, -1i64)); cpts.push((-1i64, 0i64))
+        rpts.push((0i64, -1i64)); rpts.push((-1i64, 0i64)); rpts.push((0i64, 0i64)); rpts.push((1i64, 0i64))
+        rpts.push((0i64, 1i64)); rpts.push((1i64, 1i64))
+    }
+    let bm = jbm_new(width, height)
+    let ctx = jctx_take(mut cache, JB_C_GR)
+    let ltp: u32 = 0u32
+    let ltp_ctx: u64 = if template_index == 0u64 { 0x020u64 } else { 0x008u64 }
+    for y in 0..height {
+        if prediction {
+            let s = jarith_read_bit(mut ar, mut ctx, ltp_ctx)
+            ltp ^= s
+        }
+        for x in 0..width {
+            let rx = x.to_i64() - offset_x
+            let ry = y.to_i64() - offset_y
+            let mut_label: u64 = 0u64
+            for k in 0..cpts.len() {
+                let i0 = y.to_i64() + cpts[k].1
+                let j0 = x.to_i64() + cpts[k].0
+                let bit: u64 = if i0 < 0i64 || j0 < 0i64 || j0 >= width.to_i64() { 0u64 }
+                    else if i0 < y.to_i64() || (i0 == y.to_i64() && j0 < x.to_i64()) { bm.d[i0.to_u64() * width + j0.to_u64()].to_u64() }
+                    else { 0u64 }
+                mut_label = (mut_label << 1u64) | bit
+            }
+            for k in 0..rpts.len() {
+                let i0 = y.to_i64() + rpts[k].1 - offset_y
+                let j0 = x.to_i64() + rpts[k].0 - offset_x
+                let bit = jbm_get(ref_bm, j0, i0).to_u64()
+                mut_label = (mut_label << 1u64) | bit
+            }
+            let mut_imp: i64 = -1i64
+            if ltp != 0u32 {
+                let m = jbm_get(ref_bm, rx, ry).to_i64()
+                let same = jbm_get(ref_bm, rx - 1i64, ry - 1i64).to_i64() == m &&
+                    jbm_get(ref_bm, rx, ry - 1i64).to_i64() == m &&
+                    jbm_get(ref_bm, rx + 1i64, ry - 1i64).to_i64() == m &&
+                    jbm_get(ref_bm, rx - 1i64, ry).to_i64() == m &&
+                    jbm_get(ref_bm, rx + 1i64, ry).to_i64() == m &&
+                    jbm_get(ref_bm, rx - 1i64, ry + 1i64).to_i64() == m &&
+                    jbm_get(ref_bm, rx, ry + 1i64).to_i64() == m &&
+                    jbm_get(ref_bm, rx + 1i64, ry + 1i64).to_i64() == m
+                if same { mut_imp = m }
+            }
+            let px: u32 = if mut_imp >= 0i64 { mut_imp.to_u32() } else { jarith_read_bit(mut ar, mut ctx, mut_label) }
+            bm.d[y * width + x] = px.to_u8()
+        }
+    }
+    jctx_put(mut cache, JB_C_GR, move ctx)
+    bm
+}
+
+// ---------------------------------------------------------------- regions, page and segments
+
+struct JRegionInfo {
+    w: u64,
+    h: u64,
+    x: u64,
+    y: u64,
+    op: u8,
+}
+
+fn jb_read_region_info(d: [u8], pos: u64) -> JRegionInfo {
+    JRegionInfo {
+        w: jb_u32(d, pos), h: jb_u32(d, pos + 4u64),
+        x: jb_u32(d, pos + 8u64), y: jb_u32(d, pos + 12u64),
+        op: (jb_u8(d, pos + 16u64) & 7u64).to_u8()
+    }
+}
+
+struct JPage {
+    w: u64,
+    h: u64,
+    d: Vec<u8>,
+    has_page: bool,
+    default_pixel: u8,
+    comb: u8,
+    override_comb: bool,
+    unknown_h: bool,
+    sym_pool: Vec<JBitmap>,
+    sym_export: Map<u64, Vec<u64>>,
+    pat_dicts: Map<u64, Vec<JBitmap>>,
+    regions: Map<u64, JBitmap>,
+    saved_gb: Vec<u8>,
+    saved_gr: Vec<u8>,
+    custom_tables: Map<u64, JHT>,
+}
+
+fn jpage_new() -> JPage {
+    JPage {
+        w: 0u64, h: 0u64, d: [], has_page: false, default_pixel: 0u8, comb: 0u8, override_comb: false, unknown_h: false,
+        sym_pool: [], sym_export: Map.new<u64, Vec<u64>>(),
+        pat_dicts: Map.new<u64, Vec<JBitmap>>(), regions: Map.new<u64, JBitmap>(),
+        saved_gb: [], saved_gr: [], custom_tables: Map.new<u64, JHT>()
+    }
+}
+
+fn jpage_set(mut p: JPage, w: u64, h: u64, def: u8, unknown_h: bool) {
+    p.w = w
+    p.h = h
+    p.d = Vec.filled(w * h, def)
+    p.has_page = true
+    p.default_pixel = def
+    p.unknown_h = unknown_h
+}
+
+fn jpage_ensure_h(mut p: JPage, need: u64) {
+    if !p.unknown_h || need <= p.h { return }
+    let new_h = need
+    let nd = Vec.filled(p.w * new_h, p.default_pixel)
+    for y in 0..p.h {
+        let old_off = y * p.w
+        let new_off = y * p.w
+        for x in 0..p.w { nd[new_off + x] = p.d[old_off + x] }
+    }
+    p.d = move nd
+    p.h = new_h
+}
+
+fn jpage_draw(mut p: JPage, info: JRegionInfo, bm: JBitmap) {
+    if !p.has_page || p.w == 0u64 { return }
+    let need_h = info.y + info.h
+    jpage_ensure_h(mut p, need_h)
+    let op = if p.override_comb { info.op } else { p.comb }
+    for ry in 0..info.h {
+        let py = info.y + ry
+        if py >= p.h { break }
+        for rx in 0..info.w {
+            let px = info.x + rx
+            if px >= p.w { break }
+            let src = jbm_get_u(bm, rx, ry)
+            let di = py * p.w + px
+            let old = p.d[di]
+            let nv = if op == 0u8 { old | src }
+            else if op == 1u8 { old & src }
+            else if op == 2u8 { old ^ src }
+            else if op == 3u8 { 1u8 - (old ^ src) }
+            else { src }
+            p.d[di] = nv
+        }
+    }
+}
+
+fn jpage_crop_region(p: JPage, info: JRegionInfo) -> JBitmap {
+    let bm = jbm_new(info.w, info.h)
+    for ry in 0..info.h {
+        for rx in 0..info.w {
+            let px = info.x + rx
+            let py = info.y + ry
+            if px < p.w && py < p.h { bm.d[ry * info.w + rx] = p.d[py * p.w + px] }
+        }
+    }
+    bm
+}
+
+fn jb_log2_ceil(x: u64) -> u64 {
+    if x <= 1u64 { return 0u64 }
+    let p: u64 = 1u64
+    let k: u64 = 0u64
+    while p < x { p *= 2u64; k += 1u64 }
+    k
+}
+
+fn jb_get_symbol_refs(p: JPage, refs: [u64]) -> Vec<u64> {
+    let ids: Vec<u64> = Vec.with_capacity(64)
+    for r in refs {
+        if p.sym_export.lookup(r) is .Some(v) {
+            for id in v { ids.push(id) }
+        }
+    }
+    ids
+}
+
+fn jb_mmr_bitmap(raw: [u8], start_bit: u64, width: u64, height: u64) -> Option<JBitmap> {
+    let res = ccitt_decode_bits_big(raw.to_vec(), start_bit, -1i64, width, height, true, false, false) catch { Error.Bad { .. } => return .None, Error.Pdf { .. } => return .None }
+    let bytes = res.0
+    let row_bytes = (width + 7u64) / 8u64
+    let bm = jbm_new(width, height)
+    for y in 0..height {
+        for x in 0..width {
+            let bi = y * row_bytes + x / 8u64
+            let sh = 7u64 - (x % 8u64)
+            if bi < bytes.len() && ((bytes[bi].to_u64() >> sh) & 1u64) != 0u64 { bm.d[y * width + x] = 1u8 }
+        }
+    }
+    .Some(bm)
+}
+
+fn jb_pad_ids(ids: [u64], total: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(total)
+    for id in ids { out.push(id) }
+    while out.len() < total { out.push(999999999u64) }
+    out
+}
+
+fn jb_decode_symbol_dict(mut p: JPage, seg_num: u64, refs: Vec<u64>, d: [u8], start0: u64, end: u64) -> bool {
+    let pos = start0
+    if pos + 10u64 > end + 1u64 { return false }
+    let flags = jb_u16(d, pos)
+    let huffman = (flags & 1u64) != 0u64
+    let refinement = (flags & 2u64) != 0u64
+    let ctx_use = (flags & 0x100u64) != 0u64
+    let ctx_keep = (flags & 0x200u64) != 0u64
+    let template = (flags >> 10u64) & 3u64
+    let ref_template = (flags >> 12u64) & 1u64
+    let huff_dh_sel = (flags >> 2u64) & 3u64
+    let huff_dw_sel = (flags >> 4u64) & 3u64
+    let bitmap_sel = ((flags >> 6u64) & 1u64) != 0u64
+    let agg_sel = ((flags >> 7u64) & 1u64) != 0u64
+    let mut_at: Vec<(i64, i64)> = []
+    let mut_pp = pos + 2u64
+    if !huffman {
+        let at_len = if template == 0u64 { 4u64 } else { 1u64 }
+        for _ in 0..at_len {
+            mut_at.push((jb_i8(d, mut_pp), jb_i8(d, mut_pp + 1u64)))
+            mut_pp += 2u64
+        }
+    }
+    let mut_rat: Vec<(i64, i64)> = []
+    if refinement && ref_template == 0u64 {
+        for _ in 0..2u64 {
+            mut_rat.push((jb_i8(d, mut_pp), jb_i8(d, mut_pp + 1u64)))
+            mut_pp += 2u64
+        }
+    }
+    let n_export = jb_u32(d, mut_pp)
+    let n_new = jb_u32(d, mut_pp + 4u64)
+    mut_pp += 8u64
+    if mut_pp > end { return false }
+    let slice = d[mut_pp..end]
+    let cache = jctx_new()
+    let ar = jarith_new(slice)
+    let rd = jrd_new(slice)
+    let input_ids = jb_get_symbol_refs(p, refs.view_of())
+    let local_ids: Vec<u64> = Vec.with_capacity(input_ids.len() + n_new)
+    for id in input_ids { local_ids.push(id) }
+    let code_len = jb_log2_ceil(input_ids.len() + n_new)
+    if ctx_use && p.saved_gb.len() > 0u64 { cache.arr[JB_C_GB] = p.saved_gb.clone() }
+    if ctx_use && p.saved_gr.len() > 0u64 { cache.arr[JB_C_GR] = p.saved_gr.clone() }
+    if huffman {
+        let dh_tbl = if huff_dh_sel == 0u64 || huff_dh_sel == 1u64 {
+            jb_std_table(huff_dh_sel + 4u64) ?? jht_empty()
+        } else {
+            jb_custom_huff(p, 0u64, refs.view_of()) ?? jht_empty()
+        }
+        let mut_cidx: u64 = if huff_dh_sel == 3u64 { 1u64 } else { 0u64 }
+        let dw_tbl = if huff_dw_sel == 0u64 || huff_dw_sel == 1u64 {
+            jb_std_table(huff_dw_sel + 2u64) ?? jht_empty()
+        } else {
+            let t = jb_custom_huff(p, mut_cidx, refs.view_of()) ?? jht_empty()
+            mut_cidx += 1u64
+            t
+        }
+        let bmsize_tbl = if bitmap_sel {
+            let t = jb_custom_huff(p, mut_cidx, refs.view_of()) ?? jht_empty()
+            mut_cidx += 1u64
+            t
+        } else { jb_std_table(1u64) ?? jht_empty() }
+        let agg_tbl = if agg_sel {
+            let t = jb_custom_huff(p, mut_cidx, refs.view_of()) ?? jht_empty()
+            mut_cidx += 1u64
+            t
+        } else { jb_std_table(1u64) ?? jht_empty() }
+        let rdx_tbl = jb_std_table(15u64) ?? jht_empty()
+        let rdy_tbl = jb_std_table(15u64) ?? jht_empty()
+        let rsize_tbl = jb_std_table(1u64) ?? jht_empty()
+        let table_b1 = jb_std_table(1u64) ?? jht_empty()
+        let widths: Vec<u64> = Vec.with_capacity(n_new)
+        let sym_bits = if code_len == 0u64 { 1u64 } else { code_len }
+        let cur_h: i64 = 0i64
+        let new_count: u64 = 0u64
+        while new_count < n_new {
+            let dh = jht_decode(dh_tbl, mut rd) ?? 0i64
+            cur_h += dh
+            let cur_w: i64 = 0i64
+            let total_w: u64 = 0u64
+            let first_w = widths.len()
+            let loop_w = true
+            while loop_w {
+                let dw_opt = jht_decode(dw_tbl, mut rd)
+                if dw_opt is .None { break }
+                let dw = match dw_opt { .Some(v) => v, .None => break }
+                cur_w += dw
+                let w = if cur_w > 0i64 { cur_w.to_u64() } else { 0u64 }
+                let h = if cur_h > 0i64 { cur_h.to_u64() } else { 0u64 }
+                if refinement {
+                    let inst_v = jht_decode(agg_tbl, mut rd) ?? 0i64
+                    if inst_v <= 0i64 { return false }
+                    let inst = inst_v.to_u64()
+                    let bm: JBitmap = if inst > 1u64 {
+                        let total_syms = input_ids.len() + n_new
+                        let agg_ids = jb_pad_ids(local_ids.view_of(), total_syms)
+                        let ag_tbl = JTextHuff {
+                            symbol_id: jb_uniform_table(total_syms, sym_bits),
+                            first_s: jb_std_table(6u64) ?? jht_empty(),
+                            delta_s: jb_std_table(8u64) ?? jht_empty(),
+                            delta_t: jb_std_table(11u64) ?? jht_empty(),
+                            rdw: jb_std_table(15u64) ?? jht_empty(),
+                            rdh: jb_std_table(15u64) ?? jht_empty(),
+                            rdx: jb_std_table(15u64) ?? jht_empty(),
+                            rdy: jb_std_table(15u64) ?? jht_empty(),
+                            rsize: jb_std_table(1u64) ?? jht_empty()
+                        }
+                        jb_decode_text_region_huff(w, h, 0u8, inst, 0u64,
+                            p.sym_pool.view_of(), agg_ids.view_of(), false, 0i64, 1u8, 0u8,
+                            true, ref_template, mut_rat.clone(), mut cache, ag_tbl, mut rd)
+                    } else {
+                        let sid = jrd_bits(mut rd, sym_bits)
+                        let rdx = jht_decode(rdx_tbl, mut rd) ?? 0i64
+                        let rdy = jht_decode(rdy_tbl, mut rd) ?? 0i64
+                        let bsize_v = jht_decode(rsize_tbl, mut rd) ?? 0i64
+                        jrd_align(mut rd)
+                        let start_byte = rd.bit / 8u64
+                        let refid = if sid < local_ids.len() { local_ids[sid] } else { 0u64 }
+                        let refbm = if refid < p.sym_pool.len() { p.sym_pool[refid].clone() } else { jbm_new(1u64, 1u64) }
+                        let arref = if start_byte < rd.d.len() { jarith_new(rd.d[start_byte..rd.d.len()]) } else { jarith_new([]) }
+                        let bm2 = jb_decode_refinement(w, h, ref_template, refbm, rdx, rdy, false, mut_rat.clone(), mut cache, mut arref)
+                        let bsize = if bsize_v < 0i64 { 0u64 } else { bsize_v.to_u64() }
+                        let adv = if bsize > 0u64 { bsize } else { ((w + 7u64) / 8u64) * h }
+                        rd.bit = (start_byte + adv) * 8u64
+                        bm2
+                    }
+                    let new_id = p.sym_pool.len()
+                    p.sym_pool.push(bm)
+                    local_ids.push(new_id)
+                    new_count += 1u64
+                    if new_count >= n_new {
+                        let _oob = jht_decode(dw_tbl, mut rd)
+                        loop_w = false
+                        break
+                    }
+                } else {
+                    widths.push(w)
+                    total_w += w
+                    if total_w > 1000000000000u64 { return false }
+                }
+            }
+            if !refinement {
+                let bsize_val = jht_decode(bmsize_tbl, mut rd) ?? 0i64
+                let bsize: u64 = if bsize_val < 0i64 { 0u64 } else { bsize_val.to_u64() }
+                jrd_align(mut rd)
+                let h = if cur_h > 0i64 { cur_h.to_u64() } else { 0u64 }
+                let coll: JBitmap = if bsize == 0u64 {
+                    jb_read_uncompressed(mut rd, total_w, h)
+                } else {
+                    let start_byte = rd.bit / 8u64
+                    let cb = jb_mmr_bitmap(rd.d.view_of(), start_byte * 8u64, total_w, h) ?? return false
+                    rd.bit = (start_byte + bsize) * 8u64
+                    cb
+                }
+                let count_here = widths.len() - first_w
+                let xmin: u64 = 0u64
+                for wi in first_w..widths.len() {
+                    let sw = widths[wi]
+                    let sb = jbm_new(sw, h)
+                    for y in 0..h {
+                        for x in 0..sw {
+                            if xmin + x < total_w { sb.d[y * sw + x] = coll.d[y * total_w + xmin + x] }
+                        }
+                    }
+                    let new_id = p.sym_pool.len()
+                    p.sym_pool.push(sb)
+                    local_ids.push(new_id)
+                    xmin += sw
+                }
+                new_count += count_here
+            }
+        }
+        let total = local_ids.len()
+        let flagsv: Vec<bool> = Vec.with_capacity(total)
+        let cur_flag = false
+        let guard: u64 = 0u64
+        while flagsv.len() < total && guard < total * 4u64 + 64u64 {
+            guard += 1u64
+            let rl_opt = jht_decode(table_b1, mut rd)
+            let rl = match rl_opt { .Some(v) => v, .None => break }
+            let cnt = if rl < 0i64 { 0u64 } else { rl.to_u64() }
+            for _ in 0..cnt { if flagsv.len() < total { flagsv.push(cur_flag) } }
+            cur_flag = !cur_flag
+        }
+        if ctx_keep {
+            if cache.arr[JB_C_GB].len() > 0u64 { p.saved_gb = cache.arr[JB_C_GB].clone() }
+            if cache.arr[JB_C_GR].len() > 0u64 { p.saved_gr = cache.arr[JB_C_GR].clone() }
+        }
+        let exported: Vec<u64> = Vec.with_capacity(n_export)
+        let limit = std.num.min<u64>(total, flagsv.len())
+        for i in 0..limit { if flagsv[i] { exported.push(local_ids[i]) } }
+        p.sym_export.insert(seg_num, exported)
+        return true
+    }
+    let cur_h: i64 = 0i64
+    let new_count: u64 = 0u64
+    while new_count < n_new {
+        let dh_opt = jb_decode_integer(mut cache, JB_C_IADH, mut ar)
+        let .Some(dh) = dh_opt else { return false }
+        cur_h += dh
+        let cur_w: i64 = 0i64
+        let loop_w = true
+        while loop_w {
+            let dw_opt = jb_decode_integer(mut cache, JB_C_IADW, mut ar)
+            if dw_opt is .None { break }
+            let dw = match dw_opt { .Some(v) => v, .None => break }
+            cur_w += dw
+            let w = if cur_w > 0i64 { cur_w.to_u64() } else { 0u64 }
+            let h = if cur_h > 0i64 { cur_h.to_u64() } else { 0u64 }
+            let bm: JBitmap = if refinement {
+                let inst_opt = jb_decode_integer(mut cache, JB_C_IAAI, mut ar)
+                let .Some(inst) = inst_opt else { return false }
+                if inst > 1i64 {
+                    let agg_ids = jb_pad_ids(local_ids.view_of(), input_ids.len() + n_new)
+                    jb_decode_text_region_bits(false, true, w, h, 0u8, inst.to_u64(), 1u64,
+                        p.sym_pool.view_of(), agg_ids.view_of(), code_len, false, 0i64, 1u8, 0u8,
+                        ref_template, mut_rat, mut cache, mut ar)
+                } else {
+                    let sid = jb_decode_iaid(mut cache, mut ar, code_len)
+                    let rdx_opt = jb_decode_integer(mut cache, JB_C_IARDX, mut ar)
+                    let rdy_opt = jb_decode_integer(mut cache, JB_C_IARDY, mut ar)
+                    let rdx = rdx_opt ?? 0i64
+                    let rdy = rdy_opt ?? 0i64
+                    let refid = if sid < local_ids.len() { local_ids[sid] } else { 0u64 }
+                    let refbm = p.sym_pool[refid].clone()
+                    jb_decode_refinement(w, h, ref_template, refbm, rdx, rdy, false, mut_rat, mut cache, mut ar)
+                }
+            } else {
+                match jb_decode_bitmap(false, w, h, template, false, .None, mut_at.clone(), mut cache, mut ar) {
+                    .Some(v) => v,
+                    .None => return false
+                }
+            }
+            let new_id = p.sym_pool.len()
+            p.sym_pool.push(bm)
+            local_ids.push(new_id)
+            new_count += 1u64
+            if new_count >= n_new {
+                let _oob = jb_decode_integer(mut cache, JB_C_IADW, mut ar)
+                loop_w = false
+            }
+        }
+    }
+    let total = local_ids.len()
+    let flagsv: Vec<bool> = Vec.with_capacity(total)
+    let cur_flag = false
+    let guard: u64 = 0u64
+    while flagsv.len() < total && guard < total * 4u64 + 64u64 {
+        guard += 1u64
+        let rl_opt = jb_decode_integer(mut cache, JB_C_IAEX, mut ar)
+        let .Some(rl) = rl_opt else { break }
+        let cnt = if rl < 0i64 { 0u64 } else { rl.to_u64() }
+        for _ in 0..cnt { if flagsv.len() < total { flagsv.push(cur_flag) } }
+        cur_flag = !cur_flag
+    }
+    if ctx_keep {
+        if cache.arr[JB_C_GB].len() > 0u64 { p.saved_gb = cache.arr[JB_C_GB].clone() }
+        if cache.arr[JB_C_GR].len() > 0u64 { p.saved_gr = cache.arr[JB_C_GR].clone() }
+    }
+    let exported: Vec<u64> = Vec.with_capacity(n_export)
+    let limit = std.num.min<u64>(total, flagsv.len())
+    for i in 0..limit { if flagsv[i] { exported.push(local_ids[i]) } }
+    let _ = n_export
+    p.sym_export.insert(seg_num, exported)
+    true
+}
+
+fn jb_decode_text_region_bits(
+    huffman: bool, refinement: bool, width: u64, height: u64, default_pixel: u8,
+    n_instances: u64, strip_size: u64, sym_pool: [JBitmap], input_ids0: [u64],
+    symbol_code_len: u64, transposed: bool, ds_offset: i64, ref_corner: u8, comb: u8,
+    ref_template: u64, ref_at: Vec<(i64, i64)>, mut cache: JCtx, mut ar: JArith) -> JBitmap {
+    let _ = huffman
+    let bm = jbm_new_fill(width, height, default_pixel)
+    let input_ids: Vec<u64> = Vec.with_capacity(input_ids0.len())
+    for id in input_ids0 { input_ids.push(id) }
+    let strip_t: i64 = 0i64
+    let a0 = jb_decode_integer(mut cache, JB_C_IADT, mut ar) ?? 0i64
+    strip_t = -a0
+    let first_s: i64 = 0i64
+    let i: u64 = 0u64
+    while i < n_instances {
+        let dt = jb_decode_integer(mut cache, JB_C_IADT, mut ar) ?? 0i64
+        strip_t += dt
+        let df = jb_decode_integer(mut cache, JB_C_IAFS, mut ar) ?? 0i64
+        first_s += df
+        let current_s = first_s
+        let inner = true
+        while inner && i < n_instances {
+            let current_t: i64 = if strip_size > 1u64 {
+                jb_decode_integer(mut cache, JB_C_IAIT, mut ar) ?? 0i64
+            } else { 0i64 }
+            let t = strip_size.to_i64() * strip_t + current_t
+            let sid = jb_decode_iaid(mut cache, mut ar, symbol_code_len)
+            let apply_ref = refinement && ((jb_decode_integer(mut cache, JB_C_IARI, mut ar) ?? 0i64) != 0i64)
+            let gid = if sid < input_ids.len() { input_ids[sid] } else { 0u64 }
+            let sym_base = if gid < sym_pool.len() { sym_pool[gid].clone() } else { jbm_new(1u64, 1u64) }
+            let sym_bm = sym_base
+            let sym_w = sym_bm.w.to_i64()
+            let sym_h = sym_bm.h.to_i64()
+            if apply_ref {
+                let rdw = jb_decode_integer(mut cache, JB_C_IARDW, mut ar) ?? 0i64
+                let rdh = jb_decode_integer(mut cache, JB_C_IARDH, mut ar) ?? 0i64
+                let rdx = jb_decode_integer(mut cache, JB_C_IARDX, mut ar) ?? 0i64
+                let rdy = jb_decode_integer(mut cache, JB_C_IARDY, mut ar) ?? 0i64
+                sym_w += rdw
+                sym_h += rdh
+                if sym_w > 0i64 && sym_h > 0i64 {
+                    sym_bm = jb_decode_refinement(sym_w.to_u64(), sym_h.to_u64(), ref_template, sym_bm,
+                        (rdw >> 1) + rdx, (rdh >> 1) + rdy, false, ref_at.clone(), mut cache, mut ar)
+                }
+            }
+            let offset_t = if transposed {
+                t - (if (ref_corner & 2u8) != 0u8 { sym_w - 1i64 } else { 0i64 })
+            } else {
+                t - (if (ref_corner & 1u8) != 0u8 { 0i64 } else { sym_h - 1i64 })
+            }
+            let offset_s = current_s
+            if transposed {
+                for s2 in 0..sym_h {
+                    let ry = offset_s + s2
+                    if ry < 0i64 || ry >= height.to_i64() { continue }
+                    for t2 in 0..sym_w {
+                        let rx = offset_t + t2
+                        if rx < 0i64 || rx >= width.to_i64() { continue }
+                        let sv = jbm_get(sym_bm, t2, s2)
+                        let di = ry.to_u64() * width + rx.to_u64()
+                        let old = bm.d[di]
+                        bm.d[di] = if comb == 0u8 { old | sv } else if comb == 1u8 { old & sv } else if comb == 2u8 { old ^ sv } else { 1u8 - (old ^ sv) }
+                    }
+                }
+                current_s += sym_h - 1i64
+            } else {
+                for t2 in 0..sym_h {
+                    let ry = offset_t + t2
+                    if ry < 0i64 || ry >= height.to_i64() { continue }
+                    for s2 in 0..sym_w {
+                        let rx = offset_s + s2
+                        if rx < 0i64 || rx >= width.to_i64() { continue }
+                        let sv = jbm_get(sym_bm, s2, t2)
+                        let di = ry.to_u64() * width + rx.to_u64()
+                        let old = bm.d[di]
+                        bm.d[di] = if comb == 0u8 { old | sv } else if comb == 1u8 { old & sv } else if comb == 2u8 { old ^ sv } else { 1u8 - (old ^ sv) }
+                    }
+                }
+                current_s += sym_w - 1i64
+            }
+            i += 1u64
+            let ds_opt = jb_decode_integer(mut cache, JB_C_IADS, mut ar)
+            if ds_opt is .None { break }
+            let ds = match ds_opt { .Some(v) => v, .None => break }
+            current_s += ds + ds_offset
+        }
+    }
+    bm
+}
+
+fn jb_decode_pattern_dict(d: [u8], start0: u64, end: u64, mmr: bool, template: u64,
+    pat_w: u64, pat_h: u64, max_idx: u64) -> Option<Vec<JBitmap>> {
+    let at: Vec<(i64, i64)> = Vec.with_capacity(4)
+    if !mmr {
+        at.push((-(pat_w.to_i64()), 0i64))
+        if template == 0u64 {
+            at.push((-3i64, -1i64)); at.push((2i64, -2i64)); at.push((-2i64, -2i64))
+        }
+    }
+    let col_w = (max_idx + 1u64) * pat_w
+    let cache = jctx_new()
+    let slice = d[start0..end]
+    let ar = jarith_new(slice)
+    let bmc = jb_decode_bitmap(mmr, col_w, pat_h, template, false, .None, at, mut cache, mut ar) ?? return .None
+    let pats: Vec<JBitmap> = Vec.with_capacity(max_idx + 1u64)
+    for i in 0..=max_idx {
+        let pb = jbm_new(pat_w, pat_h)
+        for y in 0..pat_h {
+            for x in 0..pat_w { pb.d[y * pat_w + x] = bmc.d[y * col_w + i * pat_w + x] }
+        }
+        pats.push(pb)
+    }
+    .Some(pats)
+}
+
+fn jb_decode_halftone(mut p: JPage, info: JRegionInfo, refs: Vec<u64>, d: [u8], start0: u64, end: u64,
+    mmr: bool, template: u64, def: u8, enable_skip: bool, hcomb: u8, grid_w: u64, grid_h: u64,
+    off_x: i64, off_y: i64, vec_x: i64, vec_y: i64) -> Option<JBitmap> {
+    let pat_id = if refs.len() > 0u64 { refs[0] } else { 0u64 }
+    let patterns: Vec<JBitmap> = match p.pat_dicts.lookup(pat_id) { .Some(v) => v, .None => return .None }
+    if patterns.len() == 0u64 { return .None }
+    let pat = patterns[0]
+    let pat_w = pat.w
+    let pat_h = pat.h
+    let bits = jb_log2_ceil(patterns.len())
+    let planes: Vec<JBitmap> = Vec.with_capacity(bits)
+    let empty_bm = jbm_new(grid_w, grid_h)
+    for _ in 0..bits { planes.push(empty_bm.clone()) }
+    let at: Vec<(i64, i64)> = Vec.with_capacity(4)
+    if !mmr {
+        at.push((if template <= 1u64 { 3i64 } else { 2i64 }, -1i64))
+        if template == 0u64 {
+            at.push((-3i64, -1i64)); at.push((2i64, -2i64)); at.push((-2i64, -2i64))
+        }
+    }
+    let skip_bm = jbm_new(grid_w, grid_h)
+    if enable_skip {
+        for mg in 0..grid_h {
+            for ng in 0..grid_w {
+                let x = off_x + mg.to_i64() * vec_y + ng.to_i64() * vec_x
+                let y = off_y + mg.to_i64() * vec_x - ng.to_i64() * vec_y
+                let px = x >> 8
+                let py = y >> 8
+                if px + pat_w.to_i64() <= 0i64 || px >= info.w.to_i64() || py + pat_h.to_i64() <= 0i64 || py >= info.h.to_i64() {
+                    skip_bm.d[mg * grid_w + ng] = 1u8
+                }
+            }
+        }
+    }
+    let cache = jctx_new()
+    let slice = d[start0..end]
+    let ar = jarith_new(slice)
+    let mpos: u64 = 0u64
+    let bit_idx: i64 = bits.to_i64() - 1i64
+    while bit_idx >= 0i64 {
+        let plane: JBitmap = if mmr {
+            let raw = d[start0..end]
+            let decoded = ccitt_decode_bits_big(raw.to_vec(), mpos, -1i64, grid_w, grid_h, true, false, false) catch { Error.Bad { .. } => return .None, Error.Pdf { .. } => return .None }
+            mpos = ((decoded.1 + 24u64 + 7u64) / 8u64) * 8u64
+            let bytes = decoded.0
+            let row_bytes = (grid_w + 7u64) / 8u64
+            let bm = jbm_new(grid_w, grid_h)
+            for y in 0..grid_h {
+                for x in 0..grid_w {
+                    let bi = y * row_bytes + x / 8u64
+                    let sh = 7u64 - (x % 8u64)
+                    if bi < bytes.len() && ((bytes[bi].to_u64() >> sh) & 1u64) != 0u64 { bm.d[y * grid_w + x] = 1u8 }
+                }
+            }
+            bm
+        } else {
+            jb_decode_bitmap(false, grid_w, grid_h, template, false, if enable_skip { .Some(skip_bm.clone()) } else { .None }, at.clone(), mut cache, mut ar) ?? return .None
+        }
+        planes[bit_idx.to_u64()] = plane
+        bit_idx -= 1i64
+    }
+    let rbm = jbm_new_fill(info.w, info.h, def)
+    let mg: u64 = 0u64
+    while mg < grid_h {
+        let ng: u64 = 0u64
+        while ng < grid_w {
+            let bit: u64 = 0u64
+            let pidx: u64 = 0u64
+            if bits > 0u64 {
+                let j: i64 = bits.to_i64() - 1i64
+                while j >= 0i64 {
+                    let bu = j.to_u64()
+                    bit ^= jbm_get_u(planes[bu], ng, mg).to_u64()
+                    pidx |= bit << j.to_u32()
+                    j -= 1i64
+                }
+            }
+            if pidx >= patterns.len() { pidx = 0u64 }
+            let pbm = patterns[pidx]
+            let gx = off_x + mg.to_i64() * vec_y + ng.to_i64() * vec_x
+            let gy = off_y + mg.to_i64() * vec_x - ng.to_i64() * vec_y
+            let px = gx >> 8
+            let py = gy >> 8
+            for i in 0..pat_h {
+                let ry = py + i.to_i64()
+                if ry < 0i64 || ry >= info.h.to_i64() { continue }
+                for j in 0..pat_w {
+                    let rx = px + j.to_i64()
+                    if rx < 0i64 || rx >= info.w.to_i64() { continue }
+                    let sv = jbm_get_u(pbm, j, i)
+                    let di = ry.to_u64() * info.w + rx.to_u64()
+                    let old = rbm.d[di]
+                    rbm.d[di] = if hcomb == 0u8 { old | sv }
+                        else if hcomb == 1u8 { old & sv }
+                        else if hcomb == 2u8 { old ^ sv }
+                        else if hcomb == 3u8 { 1u8 - (old ^ sv) }
+                        else { sv }
+                }
+            }
+            ng += 1u64
+        }
+        mg += 1u64
+    }
+    .Some(rbm)
+}
+
+struct JSegHead {
+    typ: u8,
+    num: u64,
+    page: u64,
+    refs: Vec<u64>,
+    data_start: u64,
+    data_end: u64,
+    next: u64,
+}
+
+fn jb_read_seg_header(d: [u8], pos0: u64) -> Option<JSegHead> {
+    let p0 = pos0
+    if p0 + 11u64 > d.len() { return .None }
+    let num = jb_u32(d, p0)
+    let flags = jb_u8(d, p0 + 4u64)
+    let typ = (flags & 0x3fu64).to_u8()
+    let rf = jb_u8(d, p0 + 5u64)
+    let count = (rf >> 5u64) & 7u64
+    let pos = p0 + 6u64
+    if (rf >> 5u64) == 7u64 {
+        count = ((rf & 31u64) << 24u32) | (jb_u8(d, pos) << 16u32) | (jb_u8(d, pos + 1u64) << 8u32) | jb_u8(d, pos + 2u64)
+        pos += 3u64
+        let bytes = (count + 7u64) >> 3u64
+        pos += bytes
+    } else if rf == 5u64 || rf == 6u64 {
+        return .None
+    }
+    let rsize: u64 = if num <= 256u64 { 1u64 } else if num <= 65536u64 { 2u64 } else { 4u64 }
+    let refs: Vec<u64> = Vec.with_capacity(count)
+    for _ in 0..count {
+        let rv = if rsize == 1u64 { jb_u8(d, pos) } else if rsize == 2u64 { jb_u16(d, pos) } else { jb_u32(d, pos) }
+        refs.push(rv)
+        pos += rsize
+    }
+    let page_size: u64 = if (flags & 0x40u64) != 0u64 { 4u64 } else { 1u64 }
+    let page = if page_size == 4u64 { jb_u32(d, pos) } else { jb_u8(d, pos) }
+    pos += page_size
+    let len = jb_u32(d, pos)
+    pos += 4u64
+    if len == 4294967295u32.to_u64() {
+        if typ == 38u8 {
+            if pos + 18u64 > d.len() { return .None }
+            let info = jb_read_region_info(d, pos)
+            let gflags = jb_u8(d, pos + 17u64)
+            let mmr = (gflags & 1u64) != 0u64
+            let pat: Vec<u8> = [jb_u8(d, pos + 2u64).to_u8(), jb_u8(d, pos + 3u64).to_u8(), jb_u8(d, pos + 4u64).to_u8(), jb_u8(d, pos + 5u64).to_u8()]
+            if !mmr { pat = [0xffu8, 0xacu8, pat[2], pat[3]]; pat = [0xffu8, 0xacu8, (info.h >> 24u64).to_u8(), (info.h >> 16u64).to_u8(), (info.h >> 8u64).to_u8(), info.h.to_u8()] }
+            let _ = pat
+            let found: i64 = -1i64
+            let i = pos
+            while i + 6u64 <= d.len() {
+                let ok = true
+                if !mmr { if d[i] != 0xffu8 || d[i + 1u64] != 0xacu8 { ok = false } }
+                if ok {
+                    if mmr { if d[i] != 0u8 || d[i + 1u64] != 0u8 { ok = false } }
+                }
+                if ok { len = i + 6u64 - pos; break }
+                i += 1u64
+            }
+            if len == 4294967295u32.to_u64() { return .None }
+            let _ = found
+        } else { return .None }
+    }
+    let ds = pos
+    let de = std.num.min<u64>(ds + len, d.len())
+    .Some(JSegHead { typ: typ, num: num, page: page, refs: refs, data_start: ds, data_end: de, next: ds + len })
+}
+
+fn jb_decode_tables(d: [u8], start0: u64, end: u64) -> Option<JHT> {
+    if start0 + 9u64 > end { return .None }
+    let flags = jb_u8(d, start0)
+    let lowest = jb_i32(d, start0 + 1u64)
+    let highest = jb_i32(d, start0 + 5u64)
+    let slice = d[start0 + 9u64..end]
+    let rd = jrd_new(slice)
+    let prefix_bits = ((flags >> 1u64) & 7u64) + 1u64
+    let range_bits = ((flags >> 4u64) & 7u64) + 1u64
+    let lines: Vec<JHLine> = Vec.with_capacity(32)
+    let cur_low: i64 = lowest
+    let guard: u64 = 0u64
+    while guard < 65536u64 {
+        guard += 1u64
+        let plen = jrd_bits(mut rd, prefix_bits)
+        let rlen = jrd_bits(mut rd, range_bits)
+        lines.push(jbl(cur_low, plen, rlen, 0u64, false, false))
+        if rlen >= 62u64 { cur_low += 4611686018427387904i64 } else { cur_low += 1i64 << rlen.to_i64() }
+        if cur_low >= highest { break }
+    }
+    let plen = jrd_bits(mut rd, prefix_bits)
+    lines.push(jbl(lowest - 1i64, plen, 32u64, 0u64, true, false))
+    let plen2 = jrd_bits(mut rd, prefix_bits)
+    lines.push(jbl(highest, plen2, 32u64, 0u64, false, false))
+    if (flags & 1u64) != 0u64 {
+        let plen3 = jrd_bits(mut rd, prefix_bits)
+        lines.push(jbl(0i64, plen3, 0u64, 0u64, false, true))
+    }
+    .Some(jbh_build(lines))
+}
+
+fn jb_custom_huff(p: JPage, index: u64, refs: [u64]) -> Option<JHT> {
+    let cur: u64 = 0u64
+    for r in refs {
+        if p.custom_tables.lookup(r) is .Some(t) {
+            if cur == index { return .Some(t) }
+            cur += 1u64
+        }
+    }
+    .None
+}
+
+fn jb_read_uncompressed(mut rd: JReader, width: u64, height: u64) -> JBitmap {
+    let bm = jbm_new(width, height)
+    for y in 0..height {
+        for x in 0..width {
+            bm.d[y * width + x] = jrd_bit(mut rd).to_u8()
+        }
+        jrd_align(mut rd)
+    }
+    bm
+}
+
+fn jbig2_decode(globals: [u8], data: [u8]) -> Option<Vec<u8>> {
+    let all: Vec<u8> = Vec.with_capacity(globals.len() + data.len())
+    all.push_bytes(globals)
+    all.push_bytes(data)
+    let d = all.view_of()
+    let page = jpage_new()
+    let pos: u64 = 0u64
+    let guard: u64 = 0u64
+    while pos + 11u64 <= d.len() && guard < 100000u64 {
+        guard += 1u64
+        let .Some(h) = jb_read_seg_header(d, pos) else { break }
+        pos = h.next
+        if h.data_start > d.len() || h.data_end < h.data_start { break }
+        let s = h.data_start
+        let e = h.data_end
+        if h.typ == 48u8 {
+            if s + 18u64 <= e {
+                let w = jb_u32(d, s)
+                let hv = jb_u32(d, s + 4u64)
+                let pflags = jb_u8(d, s + 16u64)
+                let def = ((pflags >> 2u64) & 1u64).to_u8()
+                let comb = ((pflags >> 3u64) & 3u64).to_u8()
+                let override = (pflags & 64u64) != 0u64
+                let unknown_h = hv == 4294967295u64
+                let huse = if unknown_h { 0u64 } else { hv }
+                jpage_set(mut page, w, huse, def, unknown_h)
+                page.comb = comb
+                page.override_comb = override
+            }
+            continue
+        }
+        if h.typ == 51u8 { break }
+        if h.typ == 53u8 {
+            if jb_decode_tables(d, s, e) is .Some(ht) { page.custom_tables.insert(h.num, ht) }
+            continue
+        }
+        if h.typ == 49u8 || h.typ == 50u8 || h.typ == 62u8 { continue }
+        if h.typ == 0u8 {
+            if !jb_decode_symbol_dict(mut page, h.num, h.refs.clone(), d, s, e) { return .None }
+            continue
+        }
+        if h.typ == 16u8 {
+            if s + 7u64 > e { return .None }
+            let pflags = jb_u8(d, s)
+            let mmr = (pflags & 1u64) != 0u64
+            let template = (pflags >> 1u64) & 3u64
+            let pat_w = jb_u8(d, s + 1u64)
+            let pat_h = jb_u8(d, s + 2u64)
+            let max_idx = jb_u32(d, s + 3u64)
+            let pats = jb_decode_pattern_dict(d, s + 7u64, e, mmr, template, pat_w, pat_h, max_idx) ?? return .None
+            page.pat_dicts.insert(h.num, pats)
+            continue
+        }
+        if h.typ == 36u8 || h.typ == 38u8 || h.typ == 39u8 {
+            if s + 18u64 > e { return .None }
+            let info = jb_read_region_info(d, s)
+            let gflags = jb_u8(d, s + 17u64)
+            let mmr = (gflags & 1u64) != 0u64
+            let template = (gflags >> 1u64) & 3u64
+            let prediction = (gflags & 8u64) != 0u64
+            let at: Vec<(i64, i64)> = []
+            let p2 = s + 18u64
+            if !mmr {
+                let at_len = if template == 0u64 { 4u64 } else { 1u64 }
+                for _ in 0..at_len {
+                    at.push((jb_i8(d, p2), jb_i8(d, p2 + 1u64)))
+                    p2 += 2u64
+                }
+            }
+            if p2 > e { return .None }
+            let cache = jctx_new()
+            let slice = d[p2..e]
+            let ar = jarith_new(slice)
+            let bm = jb_decode_bitmap(mmr, info.w, info.h, template, prediction, .None, at, mut cache, mut ar) ?? return .None
+            if h.typ == 36u8 {
+                page.regions.insert(h.num, bm)
+            } else {
+                jpage_draw(mut page, info, bm)
+            }
+            continue
+        }
+        if h.typ == 40u8 || h.typ == 42u8 || h.typ == 43u8 {
+            if s + 18u64 > e { return .None }
+            let info = jb_read_region_info(d, s)
+            let rflags = jb_u8(d, s + 17u64)
+            let template = rflags & 1u64
+            let prediction = (rflags & 2u64) != 0u64
+            let at: Vec<(i64, i64)> = []
+            let p2 = s + 18u64
+            if template == 0u64 {
+                at.push((jb_i8(d, p2), jb_i8(d, p2 + 1u64)))
+                at.push((jb_i8(d, p2 + 2u64), jb_i8(d, p2 + 3u64)))
+                p2 += 4u64
+            }
+            if p2 > e { return .None }
+            let refbm: JBitmap = if h.refs.len() > 0u64 {
+                match page.regions.lookup(h.refs[0]) { .Some(v) => v, .None => return .None }
+            } else {
+                jpage_crop_region(page, info)
+            }
+            let cache = jctx_new()
+            let slice = d[p2..e]
+            let ar = jarith_new(slice)
+            let bm = jb_decode_refinement(info.w, info.h, template, refbm, 0i64, 0i64, prediction, at, mut cache, mut ar)
+            if h.typ == 40u8 { page.regions.insert(h.num, bm) }
+            else { jpage_draw(mut page, info, bm) }
+            continue
+        }
+        if h.typ == 20u8 || h.typ == 22u8 || h.typ == 23u8 {
+            if s + 37u64 > e { return .None }
+            let info = jb_read_region_info(d, s)
+            let p = s + 17u64
+            let hflags = jb_u8(d, p)
+            let mmr = (hflags & 1u64) != 0u64
+            let template = (hflags >> 1u64) & 3u64
+            let enable_skip = (hflags & 8u64) != 0u64
+            let hcomb = ((hflags >> 4u64) & 7u64).to_u8()
+            let def = ((hflags >> 7u64) & 1u64).to_u8()
+            let grid_w = jb_u32(d, p + 1u64)
+            let grid_h = jb_u32(d, p + 5u64)
+            let oxr = jb_u32(d, p + 9u64)
+            let oyr = jb_u32(d, p + 13u64)
+            let off_x = if oxr >= 2147483648u64 { oxr.to_i64() - 4294967296i64 } else { oxr.to_i64() }
+            let off_y = if oyr >= 2147483648u64 { oyr.to_i64() - 4294967296i64 } else { oyr.to_i64() }
+            let vec_x = jb_u16(d, p + 17u64).to_i64()
+            let vec_y = jb_u16(d, p + 19u64).to_i64()
+            let bm = jb_decode_halftone(mut page, info, h.refs.clone(), d, p + 21u64, e, mmr, template, def, enable_skip, hcomb, grid_w, grid_h, off_x, off_y, vec_x, vec_y) ?? return .None
+            if h.typ == 20u8 { page.regions.insert(h.num, bm) }
+            else { jpage_draw(mut page, info, bm) }
+            continue
+        }
+        if h.typ == 4u8 || h.typ == 6u8 || h.typ == 7u8 {
+            if s + 23u64 > e { return .None }
+            let info = jb_read_region_info(d, s)
+            let tflags = jb_u16(d, s + 17u64)
+            let huffman = (tflags & 1u64) != 0u64
+            let refinement = (tflags & 2u64) != 0u64
+            let log_strip = (tflags >> 2u64) & 3u64
+            let strip_size = 1u64 << log_strip.to_u32()
+            let ref_corner = ((tflags >> 4u64) & 3u64).to_u8()
+            let transposed = (tflags & 64u64) != 0u64
+            let comb = ((tflags >> 7u64) & 3u64).to_u8()
+            let def = ((tflags >> 9u64) & 1u64).to_u8()
+            let ds_raw = ((tflags >> 10u64) & 0x1fu64).to_i64()
+            let ds_offset = if ds_raw >= 16i64 { ds_raw - 32i64 } else { ds_raw }
+            let ref_template = (tflags >> 15u64) & 1u64
+            let p2 = s + 19u64
+            let huff_flags = if huffman { let v = jb_u16(d, p2); p2 += 2u64; v } else { 0u64 }
+            let at: Vec<(i64, i64)> = []
+            if refinement && ref_template == 0u64 {
+                at.push((jb_i8(d, p2), jb_i8(d, p2 + 1u64)))
+                at.push((jb_i8(d, p2 + 2u64), jb_i8(d, p2 + 3u64)))
+                p2 += 4u64
+            }
+            let n_instances = jb_u32(d, p2)
+            p2 += 4u64
+            if p2 > e { return .None }
+            let input_ids = jb_get_symbol_refs(page, h.refs.view_of())
+            let code_len = jb_log2_ceil(input_ids.len())
+            let bm: JBitmap = if huffman {
+                let slice = d[p2..e]
+                let rd = jrd_new(slice)
+                let tables = jb_text_huff_tables(page, huff_flags, h.refs.view_of(), input_ids.len(), refinement, mut rd) ?? return .None
+                let hcache = jctx_new()
+                jb_decode_text_region_huff(info.w, info.h, def, n_instances, log_strip,
+                    page.sym_pool.view_of(), input_ids.view_of(), transposed, ds_offset, ref_corner, comb,
+                    refinement, ref_template, at, mut hcache, tables, mut rd)
+            } else {
+                let cache = jctx_new()
+                let slice = d[p2..e]
+                let ar = jarith_new(slice)
+                jb_decode_text_region_bits(false, refinement, info.w, info.h, def, n_instances, strip_size,
+                    page.sym_pool.view_of(), input_ids.view_of(), code_len, transposed, ds_offset, ref_corner, comb,
+                    ref_template, at, mut cache, mut ar)
+            }
+            if h.typ == 4u8 { page.regions.insert(h.num, bm) }
+            else { jpage_draw(mut page, info, bm) }
+            continue
+        }
+        // Unsupported segment types fail the whole stream.
+        return .None
+    }
+    if !page.has_page || page.w == 0u64 || page.h == 0u64 { return .None }
+    let row_bytes = (page.w + 7u64) / 8u64
+    let out = Vec.filled(row_bytes * page.h, 0u8)
+    for y in 0..page.h {
+        for x in 0..page.w {
+            if page.d[y * page.w + x] == 0u8 {
+                // PDF's JBIG2 filter outputs 1 for white and 0 for black.
+                let bi = y * row_bytes + x / 8u64
+                out[bi] = out[bi] | (128u64 >> (x % 8u64)).to_u8()
+            }
+        }
+    }
+    .Some(out)
+}
+
+// ---------------------------------------------------------------- Huffman tables
+
+struct JHLine {
+    range_low: i64,
+    prefix_len: u64,
+    range_len: u64,
+    prefix_code: u64,
+    is_lower: bool,
+    is_oob: bool,
+}
+
+@derive(Copy)
+struct JNode {
+    c0: i32,
+    c1: i32,
+    leaf: i32,
+}
+
+struct JHT {
+    lines: Vec<JHLine>,
+    nodes: Vec<JNode>,
+}
+
+fn jht_empty() -> JHT {
+    JHT { lines: [], nodes: [] }
+}
+
+fn jbl(range_low: i64, prefix_len: u64, range_len: u64, prefix_code: u64, is_lower: bool, is_oob: bool) -> JHLine {
+    JHLine { range_low: range_low, prefix_len: prefix_len, range_len: range_len, prefix_code: prefix_code, is_lower: is_lower, is_oob: is_oob }
+}
+
+struct JReader {
+    d: Vec<u8>,
+    bit: u64,
+}
+
+fn jrd_new(src: [u8]) -> JReader {
+    let d: Vec<u8> = Vec.with_capacity(src.len())
+    d.push_bytes(src)
+    JReader { d: d, bit: 0u64 }
+}
+
+fn jrd_bit(mut r: JReader) -> u64 {
+    let p = r.bit
+    let total = r.d.len() * 8u64
+    if p >= total { r.bit += 1u64; return 0u64 }
+    let b = (r.d[p / 8u64].to_u64() >> (7u64 - (p % 8u64)).to_u32()) & 1u64
+    r.bit += 1u64
+    b
+}
+
+fn jrd_bits(mut r: JReader, n: u64) -> u64 {
+    let v: u64 = 0u64
+    for _ in 0..n { v = (v << 1u64) | jrd_bit(mut r) }
+    v
+}
+
+fn jrd_align(mut r: JReader) {
+    r.bit = ((r.bit + 7u64) / 8u64) * 8u64
+}
+
+fn jht_tree_build(move lines: Vec<JHLine>, assign_codes: bool) -> JHT {
+    if assign_codes {
+        let maxlen: u64 = 0u64
+        for l in lines { if l.prefix_len > maxlen { maxlen = l.prefix_len } }
+        let hist: Vec<u64> = Vec.filled(maxlen + 1u64, 0u64)
+        for l in lines { if l.prefix_len <= maxlen { hist[l.prefix_len] += 1u64 } }
+        if hist.len() > 0u64 { hist[0] = 0u64 }
+        let first_code: u64 = 0u64
+        let cur_len: u64 = 1u64
+        while cur_len <= maxlen {
+            first_code = (first_code + hist[cur_len - 1u64]) << 1u32
+            let cur_code: u64 = first_code
+            for i in 0..lines.len() {
+                if lines[i].prefix_len == cur_len {
+                    lines[i].prefix_code = cur_code
+                    cur_code += 1u64
+                }
+            }
+            cur_len += 1u64
+        }
+    }
+    let nodes: Vec<JNode> = Vec.with_capacity(lines.len() * 2u64 + 1u64)
+    nodes.push(JNode { c0: -1i32, c1: -1i32, leaf: -1i32 })
+    for li in 0..lines.len() {
+        let plen = lines[li].prefix_len
+        if plen == 0u64 || plen > 40u64 { continue }
+        let pcode = lines[li].prefix_code
+        let mut_node: u64 = 0u64
+        for sh in 0..plen {
+            let bitpos = plen - 1u64 - sh
+            let bit = ((pcode >> bitpos) & 1u64).to_i32()
+            let nd = nodes[mut_node]
+            if sh + 1u64 == plen {
+                let nn = nodes.len()
+                nodes.push(JNode { c0: -1i32, c1: -1i32, leaf: li.to_i32() })
+                let mut_n = nd
+                if bit == 0i32 { mut_n.c0 = nn.to_i32() } else { mut_n.c1 = nn.to_i32() }
+                nodes[mut_node] = mut_n
+            } else {
+                let existing = if bit == 0i32 { nd.c0 } else { nd.c1 }
+                if existing >= 0i32 && existing.to_u64() < nodes.len() {
+                    mut_node = existing.to_u64()
+                } else {
+                    let nn = nodes.len()
+                    nodes.push(JNode { c0: -1i32, c1: -1i32, leaf: -1i32 })
+                    let mut_n = nd
+                    if bit == 0i32 { mut_n.c0 = nn.to_i32() } else { mut_n.c1 = nn.to_i32() }
+                    nodes[mut_node] = mut_n
+                    mut_node = nn
+                }
+            }
+        }
+    }
+    JHT { lines: lines, nodes: nodes }
+}
+
+fn jbh_build(move lines: Vec<JHLine>) -> JHT {
+    jht_tree_build(move lines, true)
+}
+
+fn jht_decode(ht: JHT, mut rd: JReader) -> Option<i64> {
+    if ht.nodes.len() == 0u64 { return .None }
+    let mut_node: u64 = 0u64
+    while true {
+        let nd = ht.nodes[mut_node]
+        if nd.leaf >= 0i32 {
+            let l = ht.lines[nd.leaf.to_u64()]
+            if l.is_oob { return .None }
+            let mut_val = l.range_low
+            if l.range_len > 0u64 {
+                let nbits = std.num.min<u64>(l.range_len, 32u64)
+                let off = jrd_bits(mut rd, nbits)
+                if l.is_lower { mut_val -= off.to_i64() } else { mut_val += off.to_i64() }
+            }
+            return .Some(mut_val)
+        }
+        let bit = jrd_bit(mut rd)
+        let nxt = if bit == 0u64 { nd.c0 } else { nd.c1 }
+        if nxt < 0i32 { return .None }
+        mut_node = nxt.to_u64()
+    }
+    .None
+}
+
+fn jb_uniform_table(n: u64, bits: u64) -> JHT {
+    let lines: Vec<JHLine> = Vec.with_capacity(n)
+    for i in 0..n {
+        lines.push(jbl(i.to_i64(), bits, 0u64, i, false, false))
+    }
+    jht_tree_build(move lines, false)
+}
+
+fn jb_std_table(n: u64) -> Option<JHT> {
+    let lines: Vec<JHLine> = Vec.with_capacity(32)
+    if n == 1u64 {
+        lines.push(jbl(0i64, 1u64, 4u64, 0u64, false, false))
+        lines.push(jbl(16i64, 2u64, 8u64, 2u64, false, false))
+        lines.push(jbl(272i64, 3u64, 16u64, 6u64, false, false))
+        lines.push(jbl(65808i64, 3u64, 32u64, 7u64, false, false))
+        return .Some(jht_tree_build(move lines, false))
+    }
+    if n == 2u64 {
+        lines.push(jbl(0i64, 1u64, 0u64, 0u64, false, false))
+        lines.push(jbl(1i64, 2u64, 0u64, 2u64, false, false))
+        lines.push(jbl(2i64, 3u64, 0u64, 6u64, false, false))
+        lines.push(jbl(3i64, 4u64, 3u64, 14u64, false, false))
+        lines.push(jbl(11i64, 5u64, 6u64, 30u64, false, false))
+        lines.push(jbl(75i64, 6u64, 32u64, 62u64, false, false))
+        lines.push(jbl(0i64, 6u64, 0u64, 63u64, false, true))
+        return .Some(jht_tree_build(move lines, false))
+    }
+    if n == 3u64 {
+        lines.push(jbl(-256i64, 8u64, 8u64, 254u64, false, false))
+        lines.push(jbl(0i64, 1u64, 0u64, 0u64, false, false))
+        lines.push(jbl(1i64, 2u64, 0u64, 2u64, false, false))
+        lines.push(jbl(2i64, 3u64, 0u64, 6u64, false, false))
+        lines.push(jbl(3i64, 4u64, 3u64, 14u64, false, false))
+        lines.push(jbl(11i64, 5u64, 6u64, 30u64, false, false))
+        lines.push(jbl(-257i64, 8u64, 32u64, 255u64, true, false))
+        lines.push(jbl(75i64, 7u64, 32u64, 126u64, false, false))
+        lines.push(jbl(0i64, 6u64, 0u64, 62u64, false, true))
+        return .Some(jht_tree_build(move lines, false))
+    }
+    if n == 4u64 {
+        lines.push(jbl(1i64, 1u64, 0u64, 0u64, false, false))
+        lines.push(jbl(2i64, 2u64, 0u64, 2u64, false, false))
+        lines.push(jbl(3i64, 3u64, 0u64, 6u64, false, false))
+        lines.push(jbl(4i64, 4u64, 3u64, 14u64, false, false))
+        lines.push(jbl(12i64, 5u64, 6u64, 30u64, false, false))
+        lines.push(jbl(76i64, 5u64, 32u64, 31u64, false, false))
+        return .Some(jht_tree_build(move lines, false))
+    }
+    if n == 5u64 {
+        lines.push(jbl(-255i64, 7u64, 8u64, 126u64, false, false))
+        lines.push(jbl(1i64, 1u64, 0u64, 0u64, false, false))
+        lines.push(jbl(2i64, 2u64, 0u64, 2u64, false, false))
+        lines.push(jbl(3i64, 3u64, 0u64, 6u64, false, false))
+        lines.push(jbl(4i64, 4u64, 3u64, 14u64, false, false))
+        lines.push(jbl(12i64, 5u64, 6u64, 30u64, false, false))
+        lines.push(jbl(-256i64, 7u64, 32u64, 127u64, true, false))
+        lines.push(jbl(76i64, 6u64, 32u64, 62u64, false, false))
+        return .Some(jht_tree_build(move lines, false))
+    }
+    if n == 6u64 {
+        lines.push(jbl(-2048i64, 5u64, 10u64, 28u64, false, false))
+        lines.push(jbl(-1024i64, 4u64, 9u64, 8u64, false, false))
+        lines.push(jbl(-512i64, 4u64, 8u64, 9u64, false, false))
+        lines.push(jbl(-256i64, 4u64, 7u64, 10u64, false, false))
+        lines.push(jbl(-128i64, 5u64, 6u64, 29u64, false, false))
+        lines.push(jbl(-64i64, 5u64, 5u64, 30u64, false, false))
+        lines.push(jbl(-32i64, 4u64, 5u64, 11u64, false, false))
+        lines.push(jbl(0i64, 2u64, 7u64, 0u64, false, false))
+        lines.push(jbl(128i64, 3u64, 7u64, 2u64, false, false))
+        lines.push(jbl(256i64, 3u64, 8u64, 3u64, false, false))
+        lines.push(jbl(512i64, 4u64, 9u64, 12u64, false, false))
+        lines.push(jbl(1024i64, 4u64, 10u64, 13u64, false, false))
+        lines.push(jbl(-2049i64, 6u64, 32u64, 62u64, true, false))
+        lines.push(jbl(2048i64, 6u64, 32u64, 63u64, false, false))
+        return .Some(jht_tree_build(move lines, false))
+    }
+    if n == 7u64 {
+        lines.push(jbl(-1024i64, 4u64, 9u64, 8u64, false, false))
+        lines.push(jbl(-512i64, 3u64, 8u64, 0u64, false, false))
+        lines.push(jbl(-256i64, 4u64, 7u64, 9u64, false, false))
+        lines.push(jbl(-128i64, 5u64, 6u64, 26u64, false, false))
+        lines.push(jbl(-64i64, 5u64, 5u64, 27u64, false, false))
+        lines.push(jbl(-32i64, 4u64, 5u64, 10u64, false, false))
+        lines.push(jbl(0i64, 4u64, 5u64, 11u64, false, false))
+        lines.push(jbl(32i64, 5u64, 5u64, 28u64, false, false))
+        lines.push(jbl(64i64, 5u64, 6u64, 29u64, false, false))
+        lines.push(jbl(128i64, 4u64, 7u64, 12u64, false, false))
+        lines.push(jbl(256i64, 3u64, 8u64, 1u64, false, false))
+        lines.push(jbl(512i64, 3u64, 9u64, 2u64, false, false))
+        lines.push(jbl(1024i64, 3u64, 10u64, 3u64, false, false))
+        lines.push(jbl(-1025i64, 5u64, 32u64, 30u64, true, false))
+        lines.push(jbl(2048i64, 5u64, 32u64, 31u64, false, false))
+        return .Some(jht_tree_build(move lines, false))
+    }
+    if n == 8u64 {
+        lines.push(jbl(-15i64, 8u64, 3u64, 252u64, false, false))
+        lines.push(jbl(-7i64, 9u64, 1u64, 508u64, false, false))
+        lines.push(jbl(-5i64, 8u64, 1u64, 253u64, false, false))
+        lines.push(jbl(-3i64, 9u64, 0u64, 509u64, false, false))
+        lines.push(jbl(-2i64, 7u64, 0u64, 124u64, false, false))
+        lines.push(jbl(-1i64, 4u64, 0u64, 10u64, false, false))
+        lines.push(jbl(0i64, 2u64, 1u64, 0u64, false, false))
+        lines.push(jbl(2i64, 5u64, 0u64, 26u64, false, false))
+        lines.push(jbl(3i64, 6u64, 0u64, 58u64, false, false))
+        lines.push(jbl(4i64, 3u64, 4u64, 4u64, false, false))
+        lines.push(jbl(20i64, 6u64, 1u64, 59u64, false, false))
+        lines.push(jbl(22i64, 4u64, 4u64, 11u64, false, false))
+        lines.push(jbl(38i64, 4u64, 5u64, 12u64, false, false))
+        lines.push(jbl(70i64, 5u64, 6u64, 27u64, false, false))
+        lines.push(jbl(134i64, 5u64, 7u64, 28u64, false, false))
+        lines.push(jbl(262i64, 6u64, 7u64, 60u64, false, false))
+        lines.push(jbl(390i64, 7u64, 8u64, 125u64, false, false))
+        lines.push(jbl(646i64, 6u64, 10u64, 61u64, false, false))
+        lines.push(jbl(-16i64, 9u64, 32u64, 510u64, true, false))
+        lines.push(jbl(1670i64, 9u64, 32u64, 511u64, false, false))
+        lines.push(jbl(0i64, 2u64, 0u64, 1u64, false, true))
+        return .Some(jht_tree_build(move lines, false))
+    }
+    if n == 9u64 {
+        lines.push(jbl(-31i64, 8u64, 4u64, 252u64, false, false))
+        lines.push(jbl(-15i64, 9u64, 2u64, 508u64, false, false))
+        lines.push(jbl(-11i64, 8u64, 2u64, 253u64, false, false))
+        lines.push(jbl(-7i64, 9u64, 1u64, 509u64, false, false))
+        lines.push(jbl(-5i64, 7u64, 1u64, 124u64, false, false))
+        lines.push(jbl(-3i64, 4u64, 1u64, 10u64, false, false))
+        lines.push(jbl(-1i64, 3u64, 1u64, 2u64, false, false))
+        lines.push(jbl(1i64, 3u64, 1u64, 3u64, false, false))
+        lines.push(jbl(3i64, 5u64, 1u64, 26u64, false, false))
+        lines.push(jbl(5i64, 6u64, 1u64, 58u64, false, false))
+        lines.push(jbl(7i64, 3u64, 5u64, 4u64, false, false))
+        lines.push(jbl(39i64, 6u64, 2u64, 59u64, false, false))
+        lines.push(jbl(43i64, 4u64, 5u64, 11u64, false, false))
+        lines.push(jbl(75i64, 4u64, 6u64, 12u64, false, false))
+        lines.push(jbl(139i64, 5u64, 7u64, 27u64, false, false))
+        lines.push(jbl(267i64, 5u64, 8u64, 28u64, false, false))
+        lines.push(jbl(523i64, 6u64, 8u64, 60u64, false, false))
+        lines.push(jbl(779i64, 7u64, 9u64, 125u64, false, false))
+        lines.push(jbl(1291i64, 6u64, 11u64, 61u64, false, false))
+        lines.push(jbl(-32i64, 9u64, 32u64, 510u64, true, false))
+        lines.push(jbl(3339i64, 9u64, 32u64, 511u64, false, false))
+        lines.push(jbl(0i64, 2u64, 0u64, 0u64, false, true))
+        return .Some(jht_tree_build(move lines, false))
+    }
+    if n == 10u64 {
+        lines.push(jbl(-21i64, 7u64, 4u64, 122u64, false, false))
+        lines.push(jbl(-5i64, 8u64, 0u64, 252u64, false, false))
+        lines.push(jbl(-4i64, 7u64, 0u64, 123u64, false, false))
+        lines.push(jbl(-3i64, 5u64, 0u64, 24u64, false, false))
+        lines.push(jbl(-2i64, 2u64, 2u64, 0u64, false, false))
+        lines.push(jbl(2i64, 5u64, 0u64, 25u64, false, false))
+        lines.push(jbl(3i64, 6u64, 0u64, 54u64, false, false))
+        lines.push(jbl(4i64, 7u64, 0u64, 124u64, false, false))
+        lines.push(jbl(5i64, 8u64, 0u64, 253u64, false, false))
+        lines.push(jbl(6i64, 2u64, 6u64, 1u64, false, false))
+        lines.push(jbl(70i64, 5u64, 5u64, 26u64, false, false))
+        lines.push(jbl(102i64, 6u64, 5u64, 55u64, false, false))
+        lines.push(jbl(134i64, 6u64, 6u64, 56u64, false, false))
+        lines.push(jbl(198i64, 6u64, 7u64, 57u64, false, false))
+        lines.push(jbl(326i64, 6u64, 8u64, 58u64, false, false))
+        lines.push(jbl(582i64, 6u64, 9u64, 59u64, false, false))
+        lines.push(jbl(1094i64, 6u64, 10u64, 60u64, false, false))
+        lines.push(jbl(2118i64, 7u64, 11u64, 125u64, false, false))
+        lines.push(jbl(-22i64, 8u64, 32u64, 254u64, true, false))
+        lines.push(jbl(4166i64, 8u64, 32u64, 255u64, false, false))
+        lines.push(jbl(0i64, 2u64, 0u64, 2u64, false, true))
+        return .Some(jht_tree_build(move lines, false))
+    }
+    if n == 11u64 {
+        lines.push(jbl(1i64, 1u64, 0u64, 0u64, false, false))
+        lines.push(jbl(2i64, 2u64, 1u64, 2u64, false, false))
+        lines.push(jbl(4i64, 4u64, 0u64, 12u64, false, false))
+        lines.push(jbl(5i64, 4u64, 1u64, 13u64, false, false))
+        lines.push(jbl(7i64, 5u64, 1u64, 28u64, false, false))
+        lines.push(jbl(9i64, 5u64, 2u64, 29u64, false, false))
+        lines.push(jbl(13i64, 6u64, 2u64, 60u64, false, false))
+        lines.push(jbl(17i64, 7u64, 2u64, 122u64, false, false))
+        lines.push(jbl(21i64, 7u64, 3u64, 123u64, false, false))
+        lines.push(jbl(29i64, 7u64, 4u64, 124u64, false, false))
+        lines.push(jbl(45i64, 7u64, 5u64, 125u64, false, false))
+        lines.push(jbl(77i64, 7u64, 6u64, 126u64, false, false))
+        lines.push(jbl(141i64, 7u64, 32u64, 127u64, false, false))
+        return .Some(jht_tree_build(move lines, false))
+    }
+    if n == 12u64 {
+        lines.push(jbl(1i64, 1u64, 0u64, 0u64, false, false))
+        lines.push(jbl(2i64, 2u64, 0u64, 2u64, false, false))
+        lines.push(jbl(3i64, 3u64, 1u64, 6u64, false, false))
+        lines.push(jbl(5i64, 5u64, 0u64, 28u64, false, false))
+        lines.push(jbl(6i64, 5u64, 1u64, 29u64, false, false))
+        lines.push(jbl(8i64, 6u64, 1u64, 60u64, false, false))
+        lines.push(jbl(10i64, 7u64, 0u64, 122u64, false, false))
+        lines.push(jbl(11i64, 7u64, 1u64, 123u64, false, false))
+        lines.push(jbl(13i64, 7u64, 2u64, 124u64, false, false))
+        lines.push(jbl(17i64, 7u64, 3u64, 125u64, false, false))
+        lines.push(jbl(25i64, 7u64, 4u64, 126u64, false, false))
+        lines.push(jbl(41i64, 8u64, 5u64, 254u64, false, false))
+        lines.push(jbl(73i64, 8u64, 32u64, 255u64, false, false))
+        return .Some(jht_tree_build(move lines, false))
+    }
+    if n == 13u64 {
+        lines.push(jbl(1i64, 1u64, 0u64, 0u64, false, false))
+        lines.push(jbl(2i64, 3u64, 0u64, 4u64, false, false))
+        lines.push(jbl(3i64, 4u64, 0u64, 12u64, false, false))
+        lines.push(jbl(4i64, 5u64, 0u64, 28u64, false, false))
+        lines.push(jbl(5i64, 4u64, 1u64, 13u64, false, false))
+        lines.push(jbl(7i64, 3u64, 3u64, 5u64, false, false))
+        lines.push(jbl(15i64, 6u64, 1u64, 58u64, false, false))
+        lines.push(jbl(17i64, 6u64, 2u64, 59u64, false, false))
+        lines.push(jbl(21i64, 6u64, 3u64, 60u64, false, false))
+        lines.push(jbl(29i64, 6u64, 4u64, 61u64, false, false))
+        lines.push(jbl(45i64, 6u64, 5u64, 62u64, false, false))
+        lines.push(jbl(77i64, 7u64, 6u64, 126u64, false, false))
+        lines.push(jbl(141i64, 7u64, 32u64, 127u64, false, false))
+        return .Some(jht_tree_build(move lines, false))
+    }
+    if n == 14u64 {
+        lines.push(jbl(-2i64, 3u64, 0u64, 4u64, false, false))
+        lines.push(jbl(-1i64, 3u64, 0u64, 5u64, false, false))
+        lines.push(jbl(0i64, 1u64, 0u64, 0u64, false, false))
+        lines.push(jbl(1i64, 3u64, 0u64, 6u64, false, false))
+        lines.push(jbl(2i64, 3u64, 0u64, 7u64, false, false))
+        return .Some(jht_tree_build(move lines, false))
+    }
+    if n == 15u64 {
+        lines.push(jbl(-24i64, 7u64, 4u64, 124u64, false, false))
+        lines.push(jbl(-8i64, 6u64, 2u64, 60u64, false, false))
+        lines.push(jbl(-4i64, 5u64, 1u64, 28u64, false, false))
+        lines.push(jbl(-2i64, 4u64, 0u64, 12u64, false, false))
+        lines.push(jbl(-1i64, 3u64, 0u64, 4u64, false, false))
+        lines.push(jbl(0i64, 1u64, 0u64, 0u64, false, false))
+        lines.push(jbl(1i64, 3u64, 0u64, 5u64, false, false))
+        lines.push(jbl(2i64, 4u64, 0u64, 13u64, false, false))
+        lines.push(jbl(3i64, 5u64, 1u64, 29u64, false, false))
+        lines.push(jbl(5i64, 6u64, 2u64, 61u64, false, false))
+        lines.push(jbl(9i64, 7u64, 4u64, 125u64, false, false))
+        lines.push(jbl(-25i64, 7u64, 32u64, 126u64, true, false))
+        lines.push(jbl(25i64, 7u64, 32u64, 127u64, false, false))
+        return .Some(jht_tree_build(move lines, false))
+    }
+    .None
+}
+
+struct JTextHuff {
+    symbol_id: JHT,
+    first_s: JHT,
+    delta_s: JHT,
+    delta_t: JHT,
+    rdw: JHT,
+    rdh: JHT,
+    rdx: JHT,
+    rdy: JHT,
+    rsize: JHT,
+}
+
+fn jb_text_huff_tables(p: JPage, hflags: u64, refs: [u64], num_symbols: u64, refinement: bool, mut rd: JReader) -> Option<JTextHuff> {
+    let run_lines: Vec<JHLine> = Vec.with_capacity(36)
+    for i in 0..35u64 {
+        let cl = jrd_bits(mut rd, 4u64)
+        run_lines.push(jbl(i.to_i64(), cl, 0u64, 0u64, false, false))
+    }
+    let run_table = jbh_build(run_lines)
+    let code_lines: Vec<JHLine> = Vec.with_capacity(num_symbols)
+    let mut_i: u64 = 0u64
+    while mut_i < num_symbols {
+        let cl_opt = jht_decode(run_table, mut rd)
+        let cl = match cl_opt { .Some(v) => v, .None => return .None }
+        if cl >= 32i64 {
+            let mut_rep: u64 = 0u64
+            let mut_rlen: u64 = 0u64
+            if cl == 32i64 {
+                if mut_i == 0u64 { return .None }
+                mut_rep = jrd_bits(mut rd, 2u64) + 3u64
+                mut_rlen = code_lines[mut_i - 1u64].prefix_len
+            } else if cl == 33i64 {
+                mut_rep = jrd_bits(mut rd, 3u64) + 3u64
+                mut_rlen = 0u64
+            } else if cl == 34i64 {
+                mut_rep = jrd_bits(mut rd, 7u64) + 11u64
+                mut_rlen = 0u64
+            } else { return .None }
+            for _ in 0..mut_rep {
+                if mut_i >= num_symbols { break }
+                code_lines.push(jbl(mut_i.to_i64(), mut_rlen, 0u64, 0u64, false, false))
+                mut_i += 1u64
+            }
+        } else {
+            code_lines.push(jbl(mut_i.to_i64(), cl.to_u64(), 0u64, 0u64, false, false))
+            mut_i += 1u64
+        }
+    }
+    jrd_align(mut rd)
+    let symbol_id = jbh_build(code_lines)
+    let fs = hflags & 3u64
+    let ds = (hflags >> 2u64) & 3u64
+    let dt = (hflags >> 4u64) & 3u64
+    let mut_cidx: u64 = 0u64
+    let first_s: JHT = if fs == 0u64 || fs == 1u64 {
+        jb_std_table(fs + 6u64) ?? jht_empty()
+    } else if fs == 3u64 {
+        let t = jb_custom_huff(p, mut_cidx, refs) ?? jht_empty()
+        mut_cidx += 1u64
+        t
+    } else { return .None }
+    let delta_s: JHT = if ds <= 2u64 {
+        jb_std_table(ds + 8u64) ?? jht_empty()
+    } else if ds == 3u64 {
+        let t = jb_custom_huff(p, mut_cidx, refs) ?? jht_empty()
+        mut_cidx += 1u64
+        t
+    } else { return .None }
+    let delta_t: JHT = if dt <= 2u64 {
+        jb_std_table(dt + 11u64) ?? jht_empty()
+    } else if dt == 3u64 {
+        let t = jb_custom_huff(p, mut_cidx, refs) ?? jht_empty()
+        mut_cidx += 1u64
+        t
+    } else { return .None }
+    let mut_rdw: JHT = jht_empty()
+    let mut_rdh: JHT = jht_empty()
+    let mut_rdx: JHT = jht_empty()
+    let mut_rdy: JHT = jht_empty()
+    let mut_rsize: JHT = jht_empty()
+    if refinement {
+        let sels: [u64; 4] = [(hflags >> 6u64) & 3u64, (hflags >> 8u64) & 3u64, (hflags >> 10u64) & 3u64, (hflags >> 12u64) & 3u64]
+        for si in 0..4u64 {
+            let sel = sels[si]
+            let t = if sel == 0u64 { jb_std_table(14u64) ?? jht_empty() }
+                else if sel == 1u64 { jb_std_table(15u64) ?? jht_empty() }
+                else if sel == 3u64 { let c = jb_custom_huff(p, mut_cidx, refs) ?? jht_empty(); mut_cidx += 1u64; c }
+                else { return .None }
+            if si == 0u64 { mut_rdw = t } else if si == 1u64 { mut_rdh = t } else if si == 2u64 { mut_rdx = t } else { mut_rdy = t }
+        }
+        if (hflags & 0x4000u64) != 0u64 {
+            mut_rsize = jb_custom_huff(p, mut_cidx, refs) ?? jht_empty()
+        } else { mut_rsize = jb_std_table(1u64) ?? jht_empty() }
+    }
+    .Some(JTextHuff { symbol_id: symbol_id, first_s: first_s, delta_s: delta_s, delta_t: delta_t,
+        rdw: mut_rdw, rdh: mut_rdh, rdx: mut_rdx, rdy: mut_rdy, rsize: mut_rsize })
+}
+
+fn jb_decode_text_region_huff(width: u64, height: u64, default_pixel: u8, n_instances: u64,
+    log_strip: u64, sym_pool: [JBitmap], input_ids0: [u64], transposed: bool, ds_offset: i64,
+    ref_corner: u8, comb: u8, refinement: bool, ref_template: u64, ref_at: Vec<(i64, i64)>,
+    mut cache: JCtx, tables: JTextHuff, mut rd: JReader) -> JBitmap {
+
+    let bm = jbm_new_fill(width, height, default_pixel)
+    let input_ids: Vec<u64> = Vec.with_capacity(input_ids0.len())
+    for id in input_ids0 { input_ids.push(id) }
+    let strip_size = 1u64 << log_strip.to_u32()
+    let mut_strip_t: i64 = 0i64
+    let a0 = jht_decode(tables.delta_t, mut rd) ?? 0i64
+    mut_strip_t = -a0
+    let mut_first_s: i64 = 0i64
+    let mut_i: u64 = 0u64
+    while mut_i < n_instances {
+        let dt = jht_decode(tables.delta_t, mut rd) ?? 0i64
+        mut_strip_t += dt
+        let df = jht_decode(tables.first_s, mut rd) ?? 0i64
+        mut_first_s += df
+        let mut_cur_s: i64 = mut_first_s
+        let inner = true
+        while inner && mut_i < n_instances {
+            let current_t: i64 = if strip_size > 1u64 { jrd_bits(mut rd, log_strip).to_i64() } else { 0i64 }
+            let t = strip_size.to_i64() * mut_strip_t + current_t
+            let sid = jht_decode(tables.symbol_id, mut rd) ?? 0i64
+            let sid_u = if sid < 0i64 { 0u64 } else { sid.to_u64() }
+            let gid = if sid_u < input_ids.len() { input_ids[sid_u] } else { 0u64 }
+            let sym_base = if gid < sym_pool.len() { sym_pool[gid].clone() } else { jbm_new(1u64, 1u64) }
+            let sym0 = sym_base
+            let sym = sym0
+            let sym_w = sym.w.to_i64()
+            let sym_h = sym.h.to_i64()
+            let apply_ref = refinement && (jrd_bit(mut rd) != 0u64)
+            if apply_ref {
+                let rdw = jht_decode(tables.rdw, mut rd) ?? 0i64
+                let rdh = jht_decode(tables.rdh, mut rd) ?? 0i64
+                let rdx = jht_decode(tables.rdx, mut rd) ?? 0i64
+                let rdy = jht_decode(tables.rdy, mut rd) ?? 0i64
+                let bsize_v = jht_decode(tables.rsize, mut rd) ?? 0i64
+                sym_w += rdw
+                sym_h += rdh
+                jrd_align(mut rd)
+                let start_byte = rd.bit / 8u64
+                if sym_w > 0i64 && sym_h > 0i64 {
+                    let wnew = sym_w.to_u64()
+                    let hnew = sym_h.to_u64()
+                    let arref = if start_byte < rd.d.len() { jarith_new(rd.d[start_byte..rd.d.len()]) } else { jarith_new([]) }
+                    sym = jb_decode_refinement(wnew, hnew, ref_template, sym, (rdw >> 1) + rdx, (rdh >> 1) + rdy,
+                        false, ref_at.clone(), mut cache, mut arref)
+                }
+                let bsize = if bsize_v < 0i64 { 0u64 } else { bsize_v.to_u64() }
+                let adv = if bsize > 0u64 { bsize }
+                    else if sym_w > 0i64 && sym_h > 0i64 { ((sym_w.to_u64() + 7u64) / 8u64) * sym_h.to_u64() } else { 0u64 }
+                rd.bit = (start_byte + adv) * 8u64
+            }
+            let offset_t = if transposed {
+                t - (if (ref_corner & 2u8) != 0u8 { sym_w - 1i64 } else { 0i64 })
+            } else {
+                t - (if (ref_corner & 1u8) != 0u8 { 0i64 } else { sym_h - 1i64 })
+            }
+            let offset_s = mut_cur_s
+            if transposed {
+                for s2 in 0..sym_h {
+                    let ry = offset_s + s2
+                    if ry < 0i64 || ry >= height.to_i64() { continue }
+                    for t2 in 0..sym_w {
+                        let rx = offset_t + t2
+                        if rx < 0i64 || rx >= width.to_i64() { continue }
+                        let sv = jbm_get(sym, t2, s2)
+                        let di = ry.to_u64() * width + rx.to_u64()
+                        let old = bm.d[di]
+                        bm.d[di] = if comb == 0u8 { old | sv } else if comb == 1u8 { old & sv } else if comb == 2u8 { old ^ sv } else { 1u8 - (old ^ sv) }
+                    }
+                }
+            } else {
+                for t2 in 0..sym_h {
+                    let ry = offset_t + t2
+                    if ry < 0i64 || ry >= height.to_i64() { continue }
+                    for s2 in 0..sym_w {
+                        let rx = offset_s + s2
+                        if rx < 0i64 || rx >= width.to_i64() { continue }
+                        let sv = jbm_get(sym, s2, t2)
+                        let di = ry.to_u64() * width + rx.to_u64()
+                        let old = bm.d[di]
+                        bm.d[di] = if comb == 0u8 { old | sv } else if comb == 1u8 { old & sv } else if comb == 2u8 { old ^ sv } else { 1u8 - (old ^ sv) }
+                    }
+                }
+            }
+            mut_i += 1u64
+            let ds_opt = jht_decode(tables.delta_s, mut rd)
+            if ds_opt is .None { break }
+            let ds = match ds_opt { .Some(v) => v, .None => break }
+            mut_cur_s += ds + ds_offset + (if transposed { sym_h - 1i64 } else { sym_w - 1i64 })
+        }
+    }
+    bm
+}

@@ -1,0 +1,1358 @@
+/// Compact JPEG 2000 (JPX/JP2) decoder: boxes/codestream, LRCP single-tile packets,
+/// MQ tier-1 bit modeling and 5/3 & 9/7 inverse wavelet transforms.
+namespace bloodpdf
+
+const JPX_LL_LABELS: [u8; 75] = [0,5,8,0,3,7,8,0,4,7,8,0,0,0,0,0,1,6,8,0,3,7,8,0,4,7,8,0,0,0,0,0,2,6,8,0,3,7,8,0,4,7,8,0,0,0,0,0,2,6,8,0,3,7,8,0,4,7,8,0,0,0,0,0,2,6,8,0,3,7,8,0,4,7,8]
+const JPX_HL_LABELS: [u8; 75] = [0,3,4,0,5,7,7,0,8,8,8,0,0,0,0,0,1,3,4,0,6,7,7,0,8,8,8,0,0,0,0,0,2,3,4,0,6,7,7,0,8,8,8,0,0,0,0,0,2,3,4,0,6,7,7,0,8,8,8,0,0,0,0,0,2,3,4,0,6,7,7,0,8,8,8]
+const JPX_HH_LABELS: [u8; 75] = [0,1,2,0,1,2,2,0,2,2,2,0,0,0,0,0,3,4,5,0,4,5,5,0,5,5,5,0,0,0,0,0,6,7,7,0,7,7,7,0,7,7,7,0,0,0,0,0,8,8,8,0,8,8,8,0,8,8,8,0,0,0,0,0,8,8,8,0,8,8,8,0,8,8,8]
+
+fn jxu16(d: [u8], p: u64) -> u64 {
+    if p + 2u64 > d.len() { return 0u64 }
+    d[p].to_u64() * 256u64 + d[p + 1u64].to_u64()
+}
+
+fn jxu32(d: [u8], p: u64) -> u64 {
+    if p + 4u64 > d.len() { return 0u64 }
+    d[p].to_u64() * 16777216u64 + d[p + 1u64].to_u64() * 65536u64 + d[p + 2u64].to_u64() * 256u64 + d[p + 3u64].to_u64()
+}
+
+fn jxceil(a: i64, b: i64) -> i64 {
+    if b <= 0i64 { return 0i64 }
+    if a >= 0i64 { (a + b - 1i64) / b } else { a / b }
+}
+
+fn jx_log2_floor(x: u64) -> u64 {
+    if x == 0u64 { return 0u64 }
+    let p: u64 = 1u64
+    let k: u64 = 0u64
+    while p * 2u64 <= x { p *= 2u64; k += 1u64 }
+    k
+}
+
+struct JpxCod {
+    scod: u64,
+    progression: u64,
+    layers: u64,
+    mct: bool,
+    levels: u64,
+    xcb: u64,
+    ycb: u64,
+    block_style: u64,
+    reversible: bool,
+    precincts: Vec<(u8, u8)>,
+}
+
+struct JpxSpqcd {
+    epsilon: i64,
+    mu: i64,
+}
+
+struct JpxQcd {
+    scalar: bool,
+    guard: u64,
+    spqcds: Vec<JpxSpqcd>,
+}
+
+struct JpxLevel {
+    w: u64,
+    h: u64,
+    items: Vec<i64>,
+    index: u64,
+}
+
+struct JpxTree {
+    levels: Vec<JpxLevel>,
+    cur: i64,
+    value: i64,
+}
+
+struct JpxIncl {
+    levels: Vec<JpxLevel>,
+    cur: i64,
+}
+
+fn jxtree_new(w0: u64, h0: u64) -> JpxTree {
+    let levels: Vec<JpxLevel> = Vec.with_capacity(8)
+    let w = w0
+    let h = h0
+    let n = jx_log2_floor(std.num.max<u64>(w, h)) + 1u64
+    for _ in 0..n {
+        levels.push(JpxLevel { w: w, h: h, items: Vec.filled(w * h, -1i64), index: 0u64 })
+        w = (w + 1u64) / 2u64
+        h = (h + 1u64) / 2u64
+    }
+    JpxTree { levels: levels, cur: 0i64, value: 0i64 }
+}
+
+fn jxtree_reset(mut t: JpxTree, i0: u64, j0: u64) {
+    let i = i0
+    let j = j0
+    let mut_level: u64 = 0u64
+    let mut_val: i64 = 0i64
+    while mut_level < t.levels.len() {
+        let idx = i + j * t.levels[mut_level].w
+        let v = t.levels[mut_level].items[idx]
+        if v >= 0i64 { mut_val = v; break }
+        t.levels[mut_level].index = idx
+        i = i >> 1u32
+        j = j >> 1u32
+        mut_level += 1u64
+    }
+    if mut_level >= t.levels.len() { mut_level = t.levels.len() - 1u64 } else if mut_val >= 0i64 && mut_level > 0u64 { mut_level -= 1u64 }
+    let idx2 = t.levels[mut_level].index
+    t.levels[mut_level].items[idx2] = mut_val
+    t.cur = mut_level.to_i64()
+}
+
+fn jxtree_inc(mut t: JpxTree) {
+    let cur = t.cur.to_u64()
+    let idx = t.levels[cur].index
+    t.levels[cur].items[idx] = t.levels[cur].items[idx] + 1i64
+}
+
+fn jxtree_next(mut t: JpxTree) -> bool {
+    let mut_cl = t.cur
+    let idx = t.levels[mut_cl.to_u64()].index
+    let val = t.levels[mut_cl.to_u64()].items[idx]
+    mut_cl -= 1i64
+    if mut_cl < 0i64 { t.value = val; return false }
+    t.cur = mut_cl
+    let idx2 = t.levels[mut_cl.to_u64()].index
+    t.levels[mut_cl.to_u64()].items[idx2] = val
+    true
+}
+
+fn jxincl_new(w0: u64, h0: u64, def: i64) -> JpxIncl {
+    let levels: Vec<JpxLevel> = Vec.with_capacity(8)
+    let w = w0
+    let h = h0
+    let n = jx_log2_floor(std.num.max<u64>(w, h)) + 1u64
+    for _ in 0..n {
+        levels.push(JpxLevel { w: w, h: h, items: Vec.filled(w * h, def), index: 0u64 })
+        w = (w + 1u64) / 2u64
+        h = (h + 1u64) / 2u64
+    }
+    JpxIncl { levels: levels, cur: 0i64 }
+}
+
+fn jxincl_propagate(mut t: JpxIncl) {
+    let mut_li = t.cur
+    if mut_li < 0i64 { return }
+    let idx = t.levels[mut_li.to_u64()].index
+    let val = t.levels[mut_li.to_u64()].items[idx]
+    while mut_li > 0i64 {
+        mut_li -= 1i64
+        let idx2 = t.levels[mut_li.to_u64()].index
+        t.levels[mut_li.to_u64()].items[idx2] = val
+    }
+}
+
+fn jxincl_reset(mut t: JpxIncl, i0: u64, j0: u64, stop: i64) -> bool {
+    let i = i0
+    let j = j0
+    let mut_level: u64 = 0u64
+    while mut_level < t.levels.len() {
+        let idx = i + j * t.levels[mut_level].w
+        t.levels[mut_level].index = idx
+        let val = t.levels[mut_level].items[idx]
+        if val == -1i64 { break }
+        if val > stop {
+            t.cur = mut_level.to_i64()
+            jxincl_propagate(mut t)
+            return false
+        }
+        i = i >> 1u32
+        j = j >> 1u32
+        mut_level += 1u64
+    }
+    if mut_level == 0u64 { t.cur = 0i64 } else { t.cur = mut_level.to_i64() - 1i64 }
+    true
+}
+
+fn jxincl_inc(mut t: JpxIncl, stop: i64) {
+    let cur = t.cur.to_u64()
+    let idx = t.levels[cur].index
+    t.levels[cur].items[idx] = stop + 1i64
+    jxincl_propagate(mut t)
+}
+
+fn jxincl_next(mut t: JpxIncl) -> bool {
+    let mut_cl = t.cur
+    let idx = t.levels[mut_cl.to_u64()].index
+    let val = t.levels[mut_cl.to_u64()].items[idx]
+    t.levels[mut_cl.to_u64()].items[idx] = -1i64
+    mut_cl -= 1i64
+    if mut_cl < 0i64 { return false }
+    t.cur = mut_cl
+    let idx2 = t.levels[mut_cl.to_u64()].index
+    t.levels[mut_cl.to_u64()].items[idx2] = val
+    true
+}
+
+struct JpxPrec {
+    cbx_min: i64,
+    cbx_max: i64,
+    cby_min: i64,
+    cby_max: i64,
+    has: bool,
+    incl: JpxIncl,
+    zero: JpxTree,
+}
+
+struct JpxCB {
+    sub_id: u64,
+    prec_id: u64,
+    precinct_num: u64,
+    cbx: i64,
+    cby: i64,
+    tbx0: u64,
+    tby0: u64,
+    tbx1: u64,
+    tby1: u64,
+    lblock: u64,
+    included: bool,
+    zero_bits: u64,
+    chunks: Vec<(u64, u64, u64)>,
+}
+
+struct JpxSub {
+    typ: u8,
+    tbx0: u64,
+    tby0: u64,
+    tbx1: u64,
+    tby1: u64,
+    res_id: u64,
+    cb_ids: Vec<u64>,
+    prec_ids: Vec<u64>,
+}
+
+struct JpxRes {
+    trx0: u64,
+    try0: u64,
+    trx1: u64,
+    try1: u64,
+    ppw: u64,
+    pph: u64,
+    num_wide: u64,
+    num_high: u64,
+    num_prec: u64,
+    pw_sub: u64,
+    ph_sub: u64,
+    sub_ids: Vec<u64>,
+}
+
+struct JpxComp {
+    precision: i64,
+    signed: bool,
+    xrsiz: u64,
+    yrsiz: u64,
+    tcx0: u64,
+    tcy0: u64,
+    tcx1: u64,
+    tcy1: u64,
+    width: u64,
+    height: u64,
+    cod: JpxCod,
+    qcd: JpxQcd,
+    res_ids: Vec<u64>,
+}
+
+struct JpxBits {
+    d: Vec<u8>,
+    pos: u64,
+    buf: u64,
+    size: u64,
+    skip: bool,
+}
+
+fn jxbits_new(src: [u8]) -> JpxBits {
+    let d: Vec<u8> = Vec.with_capacity(src.len())
+    d.push_bytes(src)
+    JpxBits { d: d, pos: 0u64, buf: 0u64, size: 0u64, skip: false }
+}
+
+fn jxbits_read(mut b: JpxBits, count: u64) -> u64 {
+    if count == 0u64 { return 0u64 }
+    let mut_c = count
+    while b.size < mut_c {
+        let byte = if b.pos < b.d.len() { b.d[b.pos].to_u64() } else { 0u64 }
+        b.pos += 1u64
+        if b.skip {
+            b.buf = (b.buf << 7u32) | byte
+            b.size += 7u64
+            b.skip = false
+        } else {
+            b.buf = (b.buf << 8u32) | byte
+            b.size += 8u64
+        }
+        if byte == 0xffu64 { b.skip = true }
+    }
+    b.size -= mut_c
+    let mask: u64 = if count >= 64u64 { std.u64.MAX } else { (1u64 << count.to_u32()) - 1u64 }
+    (b.buf >> b.size.to_u32()) & mask
+}
+
+fn jxbits_align(mut b: JpxBits) {
+    b.size = 0u64
+    if b.skip { b.pos += 1u64; b.skip = false }
+}
+
+fn jxbits_skip_marker(mut b: JpxBits, value: u64) -> bool {
+    let p = b.pos
+    if p > 0u64 && p < b.d.len() && b.d[p - 1u64].to_u64() == 0xffu64 && b.d[p].to_u64() == value {
+        b.pos += 1u64
+        return true
+    }
+    if p + 1u64 < b.d.len() && b.d[p].to_u64() == 0xffu64 && b.d[p + 1u64].to_u64() == value {
+        b.pos += 2u64
+        return true
+    }
+    false
+}
+
+struct JpxState {
+    comps: Vec<JpxComp>,
+    res: Vec<JpxRes>,
+    subs: Vec<JpxSub>,
+    cbs: Vec<JpxCB>,
+    precs: Vec<JpxPrec>,
+    tile_data: Vec<u8>,
+}
+
+fn jpx_build_subband(mut st: JpxState, res_id: u64, typ: u8, tbx0: u64, tby0: u64, tbx1: u64, tby1: u64, xcb_: u64, ycb_: u64, ppw_sub: u64, pph_sub: u64, num_wide: u64) -> u64 {
+    let sid = st.subs.len()
+    let cbw = 1u64 << xcb_.to_u32()
+    let cbh = 1u64 << ycb_.to_u32()
+    let cbx0 = tbx0 >> xcb_.to_u32()
+    let cby0 = tby0 >> ycb_.to_u32()
+    let cbx1 = (tbx1 + cbw - 1u64) >> xcb_.to_u32()
+    let cby1 = (tby1 + cbh - 1u64) >> ycb_.to_u32()
+    let cb_ids: Vec<u64> = Vec.with_capacity(8)
+    let prec_ids: Vec<u64> = Vec.with_capacity(8)
+    let j = cby0
+    while j < cby1 {
+        let i = cbx0
+        while i < cbx1 {
+            let c0 = i * cbw
+            let r0 = j * cbh
+            let c1 = (i + 1u64) * cbw
+            let r1 = (j + 1u64) * cbh
+            let t0 = std.num.max<u64>(tbx0, c0)
+            let ty0 = std.num.max<u64>(tby0, r0)
+            let t1 = std.num.min<u64>(tbx1, c1)
+            let ty1 = std.num.min<u64>(tby1, r1)
+            if t1 > t0 && ty1 > ty0 {
+                let pi = (t0 - tbx0) / ppw_sub
+                let pj = (ty0 - tby0) / pph_sub
+                let pnum = pi + pj * num_wide
+                while prec_ids.len() <= pnum {
+                    let pid = st.precs.len()
+                    st.precs.push(JpxPrec { cbx_min: i.to_i64(), cbx_max: i.to_i64(), cby_min: j.to_i64(), cby_max: j.to_i64(), has: false, incl: jxincl_new(1u64, 1u64, 0i64), zero: jxtree_new(1u64, 1u64) })
+                    prec_ids.push(pid)
+                }
+                let pid = prec_ids[pnum]
+                let pminx = st.precs[pid].cbx_min
+                let pmaxx = st.precs[pid].cbx_max
+                let pminy = st.precs[pid].cby_min
+                let pmaxy = st.precs[pid].cby_max
+                if i.to_i64() < pminx { st.precs[pid].cbx_min = i.to_i64() }
+                if i.to_i64() > pmaxx { st.precs[pid].cbx_max = i.to_i64() }
+                if j.to_i64() < pminy { st.precs[pid].cby_min = j.to_i64() }
+                if j.to_i64() > pmaxy { st.precs[pid].cby_max = j.to_i64() }
+                let cbid = st.cbs.len()
+                st.cbs.push(JpxCB { sub_id: sid, prec_id: pid, precinct_num: pnum, cbx: i.to_i64(), cby: j.to_i64(), tbx0: t0, tby0: ty0, tbx1: t1, tby1: ty1, lblock: 3u64, included: false, zero_bits: 0u64, chunks: [] })
+                cb_ids.push(cbid)
+            }
+            i += 1u64
+        }
+        j += 1u64
+    }
+    st.subs.push(JpxSub { typ: typ, tbx0: tbx0, tby0: tby0, tbx1: tbx1, tby1: tby1, res_id: res_id, cb_ids: cb_ids, prec_ids: prec_ids })
+    sid
+}
+
+fn jpx_get_blocks_dim(cod: JpxCod, r: u64) -> (u64, u64, u64, u64) {
+    let ppx = if (cod.scod & 1u64) != 0u64 { cod.precincts[r].0.to_u64() } else { 15u64 }
+    let ppy = if (cod.scod & 1u64) != 0u64 { cod.precincts[r].1.to_u64() } else { 15u64 }
+    let xcb_ = if r > 0u64 { std.num.min<u64>(cod.xcb, ppx - 1u64) } else { std.num.min<u64>(cod.xcb, ppx) }
+    let ycb_ = if r > 0u64 { std.num.min<u64>(cod.ycb, ppy - 1u64) } else { std.num.min<u64>(cod.ycb, ppy) }
+    (ppx, ppy, xcb_, ycb_)
+}
+
+fn jpx_build_packets(mut st: JpxState, comp: JpxComp, cidx: u64) {
+    let levels = comp.cod.levels
+    let r0: u64 = 0u64
+    while r0 <= levels {
+        let (ppx, ppy, xcb_, ycb_) = jpx_get_blocks_dim(comp.cod, r0)
+        let scale = 1u64 << (levels - r0).to_u32()
+        let trx0 = jxceil(comp.tcx0.to_i64(), scale.to_i64()).to_u64()
+        let try0 = jxceil(comp.tcy0.to_i64(), scale.to_i64()).to_u64()
+        let trx1 = jxceil(comp.tcx1.to_i64(), scale.to_i64()).to_u64()
+        let try1 = jxceil(comp.tcy1.to_i64(), scale.to_i64()).to_u64()
+        let pw = 1u64 << ppx.to_u32()
+        let ph = 1u64 << ppy.to_u32()
+        let pw_sub = if r0 == 0u64 { pw } else { pw / 2u64 }
+        let ph_sub = if r0 == 0u64 { ph } else { ph / 2u64 }
+        let num_wide = if trx1 > trx0 { (trx1 + pw - 1u64) / pw - trx0 / pw } else { 0u64 }
+        let num_high = if try1 > try0 { (try1 + ph - 1u64) / ph - try0 / ph } else { 0u64 }
+        let rid = st.res.len()
+        st.res.push(JpxRes { trx0: trx0, try0: try0, trx1: trx1, try1: try1, ppw: ppx, pph: ppy, num_wide: num_wide, num_high: num_high, num_prec: num_wide * num_high, pw_sub: pw_sub, ph_sub: ph_sub, sub_ids: [] })
+        let sub_ids: Vec<u64> = Vec.with_capacity(3)
+        if r0 == 0u64 {
+            let sid = jpx_build_subband(mut st, rid, 0u8, trx0, try0, trx1, try1, xcb_, ycb_, pw_sub, ph_sub, num_wide)
+            sub_ids.push(sid)
+        } else {
+            let bscale = 1u64 << (levels - r0 + 1u64).to_u32()
+            let cx0 = comp.tcx0.to_i64()
+            let cy0 = comp.tcy0.to_i64()
+            let cx1 = comp.tcx1.to_i64()
+            let cy1 = comp.tcy1.to_i64()
+            let bs = bscale.to_i64()
+            let half = (bs * 2i64) / 2i64
+            let hl0 = jxceil(2i64 * cx0 - bs, 2i64 * bs).to_u64()
+            let hl1 = jxceil(2i64 * cx1 - bs, 2i64 * bs).to_u64()
+            let hl_y0 = jxceil(cy0, bs).to_u64()
+            let hl_y1 = jxceil(cy1, bs).to_u64()
+            let sid_hl = jpx_build_subband(mut st, rid, 1u8, hl0, hl_y0, hl1, hl_y1, xcb_, ycb_, pw_sub, ph_sub, num_wide)
+            sub_ids.push(sid_hl)
+            let lh_x0 = jxceil(cx0, bs).to_u64()
+            let lh_x1 = jxceil(cx1, bs).to_u64()
+            let lh_y0 = jxceil(2i64 * cy0 - bs, 2i64 * bs).to_u64()
+            let lh_y1 = jxceil(2i64 * cy1 - bs, 2i64 * bs).to_u64()
+            let sid_lh = jpx_build_subband(mut st, rid, 2u8, lh_x0, lh_y0, lh_x1, lh_y1, xcb_, ycb_, pw_sub, ph_sub, num_wide)
+            sub_ids.push(sid_lh)
+            let sid_hh = jpx_build_subband(mut st, rid, 3u8, hl0, lh_y0, hl1, lh_y1, xcb_, ycb_, pw_sub, ph_sub, num_wide)
+            sub_ids.push(sid_hh)
+        }
+        st.res[rid].sub_ids = sub_ids
+        st.comps[cidx].res_ids.push(rid)
+        r0 += 1u64
+    }
+}
+
+fn jx_read_codingpasses(mut b: JpxBits) -> u64 {
+    if jxbits_read(mut b, 1u64) == 0u64 { return 1u64 }
+    if jxbits_read(mut b, 1u64) == 0u64 { return 2u64 }
+    let v = jxbits_read(mut b, 2u64)
+    if v < 3u64 { return v + 3u64 }
+    let v2 = jxbits_read(mut b, 5u64)
+    if v2 < 31u64 { return v2 + 6u64 }
+    let v3 = jxbits_read(mut b, 7u64)
+    v3 + 37u64
+}
+
+fn jx_parse_packet(mut st: JpxState, mut bits: JpxBits, layer: u64, r: u64, cidx: u64, k: u64) -> Option<()> {
+    let rid = st.comps[cidx].res_ids[r]
+    let nsub = st.res[rid].sub_ids.len()
+    let queue_cb: Vec<u64> = Vec.with_capacity(16)
+    let queue_cp: Vec<u64> = Vec.with_capacity(16)
+    let queue_len: Vec<u64> = Vec.with_capacity(16)
+    let si: u64 = 0u64
+    while si < nsub {
+        let sid = st.res[rid].sub_ids[si]
+        let ncb = st.subs[sid].cb_ids.len()
+        let ci: u64 = 0u64
+        while ci < ncb {
+            let cbid = st.subs[sid].cb_ids[ci]
+            ci += 1u64
+            if st.cbs[cbid].precinct_num != k { continue }
+            let pid = st.cbs[cbid].prec_id
+            let cbx = st.cbs[cbid].cbx
+            let cby = st.cbs[cbid].cby
+            let codeblock_included = false
+            let first_time = false
+            if st.cbs[cbid].included {
+                codeblock_included = jxbits_read(mut bits, 1u64) != 0u64
+            } else {
+                if !st.precs[pid].has {
+                    let cminx = st.precs[pid].cbx_min
+                    let cmaxx = st.precs[pid].cbx_max
+                    let cminy = st.precs[pid].cby_min
+                    let cmaxy = st.precs[pid].cby_max
+                    let tw = (cmaxx - cminx + 1i64).to_u64()
+                    let th = (cmaxy - cminy + 1i64).to_u64()
+                    st.precs[pid].incl = jxincl_new(tw, th, layer.to_i64())
+                    st.precs[pid].zero = jxtree_new(tw, th)
+                    st.precs[pid].has = true
+                    let l: u64 = 0u64
+                    while l < layer {
+                        if jxbits_read(mut bits, 1u64) != 0u64 { return .None }
+                        l += 1u64
+                    }
+                }
+                let col = (cbx - st.precs[pid].cbx_min).to_u64()
+                let row = (cby - st.precs[pid].cby_min).to_u64()
+                if jxincl_reset(mut st.precs[pid].incl, col, row, layer.to_i64()) {
+                    let done = false
+                    while !done {
+                        if jxbits_read(mut bits, 1u64) != 0u64 {
+                            if !jxincl_next(mut st.precs[pid].incl) {
+                                st.cbs[cbid].included = true
+                                codeblock_included = true
+                                first_time = true
+                                done = true
+                            }
+                        } else {
+                            jxincl_inc(mut st.precs[pid].incl, layer.to_i64())
+                            done = true
+                        }
+                    }
+                }
+            }
+            if !codeblock_included { continue }
+            if first_time {
+                let col = (cbx - st.precs[pid].cbx_min).to_u64()
+                let row = (cby - st.precs[pid].cby_min).to_u64()
+                jxtree_reset(mut st.precs[pid].zero, col, row)
+                let done = false
+                while !done {
+                    if jxbits_read(mut bits, 1u64) != 0u64 {
+                        if !jxtree_next(mut st.precs[pid].zero) { done = true }
+                    } else {
+                        jxtree_inc(mut st.precs[pid].zero)
+                    }
+                }
+                st.cbs[cbid].zero_bits = st.precs[pid].zero.value.to_u64()
+            }
+            let codingpasses = jx_read_codingpasses(mut bits)
+            while jxbits_read(mut bits, 1u64) != 0u64 { st.cbs[cbid].lblock += 1u64 }
+            let cp_log = jx_log2_floor(codingpasses)
+            let base_bits = if codingpasses < (1u64 << cp_log.to_u32()) { cp_log - 1u64 } else { cp_log }
+            let nbits = base_bits + st.cbs[cbid].lblock
+            if nbits > 32u64 { return .None }
+            let coded_len = jxbits_read(mut bits, nbits)
+            queue_cb.push(cbid)
+            queue_cp.push(codingpasses)
+            queue_len.push(coded_len)
+        }
+        si += 1u64
+    }
+    jxbits_align(mut bits)
+    if (st.comps[cidx].cod.scod & 4u64) != 0u64 {
+        let _ = jxbits_skip_marker(mut bits, 0x92u64)
+    }
+    let q: u64 = 0u64
+    while q < queue_cb.len() {
+        let cbid = queue_cb[q]
+        let dlen = queue_len[q]
+        let start = bits.pos
+        let end = start + dlen
+        if end > bits.d.len() {
+            // truncate corrupt tail
+            st.cbs[cbid].chunks.push((start, bits.d.len(), queue_cp[q]))
+            bits.pos = bits.d.len()
+        } else {
+            st.cbs[cbid].chunks.push((start, end, queue_cp[q]))
+            bits.pos = end
+        }
+        q += 1u64
+    }
+    .Some(())
+}
+
+struct JpxBitModel {
+    w: u64,
+    h: u64,
+    lab: u8,
+    neigh: Vec<u8>,
+    sign: Vec<u8>,
+    mag: Vec<u32>,
+    flags: Vec<u8>,
+    bits: Vec<u8>,
+    ctx: Vec<u8>,
+}
+
+fn jpx_bm_new(w: u64, h: u64, typ: u8, zero_bits: u64) -> JpxBitModel {
+    let lab: u8 = if typ == 3u8 { 2u8 } else if typ == 1u8 { 1u8 } else { 0u8 }
+    let n = w * h
+    let bits = Vec.filled(n, zero_bits.to_u8())
+    let ctx = Vec.filled(19u64, 0u8)
+    ctx[0] = 8u8
+    ctx[17] = 92u8
+    ctx[18] = 6u8
+    JpxBitModel { w: w, h: h, lab: lab, neigh: Vec.filled(n, 0u8), sign: Vec.filled(n, 0u8), mag: Vec.filled(n, 0u32), flags: Vec.filled(n, 0u8), bits: bits, ctx: ctx }
+}
+
+fn jpx_bm_labels(bm: JpxBitModel, idx: u64) -> u8 {
+    let v = bm.neigh[idx]
+    if bm.lab == 2u8 { JPX_HH_LABELS[v] }
+    else if bm.lab == 1u8 { JPX_HL_LABELS[v] }
+    else { JPX_LL_LABELS[v] }
+}
+
+fn jpx_bm_set_neighbors(mut bm: JpxBitModel, row: u64, col: u64, idx: u64) {
+    let w = bm.w
+    let h = bm.h
+    if row > 0u64 {
+        let i = idx - w
+        if col > 0u64 { bm.neigh[i - 1u64] += 16u8 }
+        if col + 1u64 < w { bm.neigh[i + 1u64] += 16u8 }
+        bm.neigh[i] += 4u8
+    }
+    if row + 1u64 < h {
+        let i = idx + w
+        if col > 0u64 { bm.neigh[i - 1u64] += 16u8 }
+        if col + 1u64 < w { bm.neigh[i + 1u64] += 16u8 }
+        bm.neigh[i] += 4u8
+    }
+    if col > 0u64 { bm.neigh[idx - 1u64] += 1u8 }
+    if col + 1u64 < w { bm.neigh[idx + 1u64] += 1u8 }
+    bm.neigh[idx] = bm.neigh[idx] | 128u8
+}
+
+fn jpx_bm_sign_bit(mut bm: JpxBitModel, mut ar: JArith, row: u64, col: u64, idx: u64) -> u8 {
+    let w = bm.w
+    let h = bm.h
+    let contrib: i32 = 0i32
+    let sign0: i32 = 0i32
+    let sign1: i32 = 0i32
+    let s1 = col > 0u64 && bm.mag[idx - 1u64] != 0u32
+    if col + 1u64 < w && bm.mag[idx + 1u64] != 0u32 {
+        sign1 = bm.sign[idx + 1u64].to_i32()
+        if s1 { sign0 = bm.sign[idx - 1u64].to_i32(); contrib = 1 - sign1 - sign0 }
+        else { contrib = 1 - sign1 - sign1 }
+    } else if s1 { sign0 = bm.sign[idx - 1u64].to_i32(); contrib = 1 - sign0 - sign0 }
+    let hcontrib = 3 * contrib
+    s1 = row > 0u64 && bm.mag[idx - w] != 0u32
+    if row + 1u64 < h && bm.mag[idx + w] != 0u32 {
+        sign1 = bm.sign[idx + w].to_i32()
+        if s1 { sign0 = bm.sign[idx - w].to_i32(); contrib = 1 - sign1 - sign0 + hcontrib }
+        else { contrib = 1 - sign1 - sign1 + hcontrib }
+    } else if s1 { sign0 = bm.sign[idx - w].to_i32(); contrib = 1 - sign0 - sign0 + hcontrib }
+    else { contrib = hcontrib }
+    if contrib >= 0i32 {
+        let label = (9 + contrib).to_u64()
+        jarith_read_bit(mut ar, mut bm.ctx, label).to_u8()
+    } else {
+        let label = (9 - contrib).to_u64()
+        (jarith_read_bit(mut ar, mut bm.ctx, label) ^ 1u32).to_u8()
+    }
+}
+
+fn jpx_bm_sig_pass(mut bm: JpxBitModel, mut ar: JArith) {
+    let w = bm.w
+    let h = bm.h
+    let i0: u64 = 0u64
+    while i0 < h {
+        let j: u64 = 0u64
+        while j < w {
+            let i1: u64 = 0u64
+            while i1 < 4u64 {
+                let i = i0 + i1
+                if i >= h { break }
+                let idx = i * w + j
+                bm.flags[idx] &= 254u8
+                if bm.mag[idx] != 0u32 || bm.neigh[idx] == 0u8 { i1 += 1u64; continue }
+                let label = jpx_bm_labels(bm, idx).to_u64()
+                let dec = jarith_read_bit(mut ar, mut bm.ctx, label)
+                if dec != 0u32 {
+                    let sg = jpx_bm_sign_bit(mut bm, mut ar, i, j, idx)
+                    bm.sign[idx] = sg
+                    bm.mag[idx] = 1u32
+                    jpx_bm_set_neighbors(mut bm, i, j, idx)
+                    bm.flags[idx] |= 2u8
+                }
+                bm.bits[idx] += 1u8
+                bm.flags[idx] |= 1u8
+                i1 += 1u64
+            }
+            j += 1u64
+        }
+        i0 += 4u64
+    }
+}
+
+fn jpx_bm_refine_pass(mut bm: JpxBitModel, mut ar: JArith) {
+    let w = bm.w
+    let h = bm.h
+    let len = w * h
+    let w4 = w * 4u64
+    let index0: u64 = 0u64
+    while index0 < len {
+        let index_next = std.num.min<u64>(len, index0 + w4)
+        let j: u64 = 0u64
+        while j < w {
+            let idx = index0 + j
+            while idx < index_next {
+                if bm.mag[idx] == 0u32 || (bm.flags[idx] & 1u8) != 0u8 { idx += w; continue }
+                let label: u64 = 16u64
+                if (bm.flags[idx] & 2u8) != 0u8 {
+                    bm.flags[idx] ^= 2u8
+                    label = if (bm.neigh[idx] & 127u8) == 0u8 { 15u64 } else { 14u64 }
+                }
+                let bit = jarith_read_bit(mut ar, mut bm.ctx, label)
+                bm.mag[idx] = (bm.mag[idx] << 1u32) | bit
+                bm.bits[idx] += 1u8
+                bm.flags[idx] |= 1u8
+                idx += w
+            }
+            j += 1u64
+        }
+        index0 = index_next
+    }
+}
+
+fn jpx_bm_cleanup_pass(mut bm: JpxBitModel, mut ar: JArith) {
+    let w = bm.w
+    let h = bm.h
+    let i0: u64 = 0u64
+    while i0 < h {
+        let i_next = std.num.min<u64>(i0 + 4u64, h)
+        let check_all = i0 + 3u64 < h
+        let base = i0 * w
+        let j: u64 = 0u64
+        while j < w {
+            let index0 = base + j
+            let all_empty = check_all &&
+                bm.flags[index0] == 0u8 && bm.flags[index0 + w] == 0u8 && bm.flags[index0 + 2u64 * w] == 0u8 && bm.flags[index0 + 3u64 * w] == 0u8 &&
+                bm.neigh[index0] == 0u8 && bm.neigh[index0 + w] == 0u8 && bm.neigh[index0 + 2u64 * w] == 0u8 && bm.neigh[index0 + 3u64 * w] == 0u8
+            let i1: u64 = 0u64
+            let idx = index0
+            if all_empty {
+                let has = jarith_read_bit(mut ar, mut bm.ctx, 18u64)
+                if has == 0u32 {
+                    bm.bits[index0] += 1u8
+                    bm.bits[index0 + w] += 1u8
+                    bm.bits[index0 + 2u64 * w] += 1u8
+                    bm.bits[index0 + 3u64 * w] += 1u8
+                    j += 1u64
+                    continue
+                }
+                let bit1 = jarith_read_bit(mut ar, mut bm.ctx, 17u64)
+                let bit0 = jarith_read_bit(mut ar, mut bm.ctx, 17u64)
+                i1 = ((bit1 << 1u32) | bit0).to_u64()
+                let ii0 = i0
+                if i1 != 0u64 { idx += i1 * w }
+                let i_for_sign = ii0 + i1
+                let sg = jpx_bm_sign_bit(mut bm, mut ar, i_for_sign, j, idx)
+                bm.sign[idx] = sg
+                bm.mag[idx] = 1u32
+                jpx_bm_set_neighbors(mut bm, i_for_sign, j, idx)
+                bm.flags[idx] |= 2u8
+                let idx2 = index0
+                let i2 = i0
+                while i2 <= i_for_sign { bm.bits[idx2] += 1u8; idx2 += w; i2 += 1u64 }
+                i1 += 1u64
+                idx = index0 + i1 * w
+            }
+            let i = i0 + i1
+            while i < i_next {
+                if bm.mag[idx] != 0u32 || (bm.flags[idx] & 1u8) != 0u8 { i += 1u64; idx += w; continue }
+                let label = jpx_bm_labels(bm, idx).to_u64()
+                let dec = jarith_read_bit(mut ar, mut bm.ctx, label)
+                if dec == 1u32 {
+                    let sg = jpx_bm_sign_bit(mut bm, mut ar, i, j, idx)
+                    bm.sign[idx] = sg
+                    bm.mag[idx] = 1u32
+                    jpx_bm_set_neighbors(mut bm, i, j, idx)
+                    bm.flags[idx] |= 2u8
+                }
+                bm.bits[idx] += 1u8
+                i += 1u64
+                idx += w
+            }
+            j += 1u64
+        }
+        i0 = i_next
+    }
+}
+
+struct JpxResData {
+    w: u64,
+    h: u64,
+    items: Vec<f32>,
+}
+
+fn jpx_extend(mut x: Vec<f32>, offset: u64, size: u64) {
+    let i1 = offset.to_i64() - 1i64
+    let j1 = offset.to_i64() + 1i64
+    let i2 = (offset + size).to_i64() - 2i64
+    let j2 = (offset + size).to_i64()
+    let k: u64 = 0u64
+    while k < 4u64 {
+        x[i1.to_u64()] = x[j1.to_u64()]
+        x[j2.to_u64()] = x[i2.to_u64()]
+        i1 -= 1i64; j1 += 1i64; i2 -= 1i64; j2 += 1i64
+        k += 1u64
+    }
+}
+
+fn jpx_filter(mut x: Vec<f32>, offset: u64, length: u64, rev: bool) {
+    let half = length >> 1u32
+    if rev {
+        let j = offset.to_i64()
+        let n = half + 1u64
+        while n > 0u64 {
+            let a = x[(j - 1i64).to_u64()].to_f64()
+            let c = x[(j + 1i64).to_u64()].to_f64()
+            x[j.to_u64()] = (std.f64.floor((a + c + 2.0) / 4.0)).to_f32()
+            j += 2i64; n -= 1u64
+        }
+        j = offset.to_i64() + 1i64
+        n = half
+        while n > 0u64 {
+            let a = x[(j - 1i64).to_u64()].to_f64()
+            let c = x[(j + 1i64).to_u64()].to_f64()
+            x[j.to_u64()] = (x[j.to_u64()].to_f64() + std.f64.floor((a + c) / 2.0)).to_f32()
+            j += 2i64; n -= 1u64
+        }
+        return
+    }
+    let alpha = -1.586134342059924
+    let beta = -0.052980118572961
+    let gamma = 0.882911075530934
+    let delta = 0.443506852043971
+    let kf = 1.230174104914001
+    let kfi = 1.0 / kf
+    let j = offset.to_i64() - 3i64
+    let n = half + 4u64
+    while n > 0u64 {
+        x[j.to_u64()] = (x[j.to_u64()].to_f64() * kfi).to_f32()
+        j += 2i64; n -= 1u64
+    }
+    j = offset.to_i64() - 2i64
+    let cur = delta * x[(j - 1i64).to_u64()].to_f64()
+    n = half + 3u64
+    while n > 0u64 {
+        let nxt = delta * x[(j + 1i64).to_u64()].to_f64()
+        x[j.to_u64()] = (kf * x[j.to_u64()].to_f64() - cur - nxt).to_f32()
+        n -= 1u64
+        if n == 0u64 { break }
+        j += 2i64
+        cur = delta * x[(j + 1i64).to_u64()].to_f64()
+        x[j.to_u64()] = (kf * x[j.to_u64()].to_f64() - cur - nxt).to_f32()
+        n -= 1u64
+        j += 2i64
+    }
+    j = offset.to_i64() - 1i64
+    cur = gamma * x[(j - 1i64).to_u64()].to_f64()
+    n = half + 2u64
+    while n > 0u64 {
+        let nxt = gamma * x[(j + 1i64).to_u64()].to_f64()
+        x[j.to_u64()] = (x[j.to_u64()].to_f64() - cur - nxt).to_f32()
+        n -= 1u64
+        if n == 0u64 { break }
+        j += 2i64
+        cur = gamma * x[(j + 1i64).to_u64()].to_f64()
+        x[j.to_u64()] = (x[j.to_u64()].to_f64() - cur - nxt).to_f32()
+        n -= 1u64
+        j += 2i64
+    }
+    j = offset.to_i64()
+    cur = beta * x[(j - 1i64).to_u64()].to_f64()
+    n = half + 1u64
+    while n > 0u64 {
+        let nxt = beta * x[(j + 1i64).to_u64()].to_f64()
+        x[j.to_u64()] = (x[j.to_u64()].to_f64() - cur - nxt).to_f32()
+        n -= 1u64
+        if n == 0u64 { break }
+        j += 2i64
+        cur = beta * x[(j + 1i64).to_u64()].to_f64()
+        x[j.to_u64()] = (x[j.to_u64()].to_f64() - cur - nxt).to_f32()
+        n -= 1u64
+        j += 2i64
+    }
+    if half != 0u64 {
+        j = offset.to_i64() + 1i64
+        cur = alpha * x[(j - 1i64).to_u64()].to_f64()
+        n = half
+        while n > 0u64 {
+            let nxt = alpha * x[(j + 1i64).to_u64()].to_f64()
+            x[j.to_u64()] = (x[j.to_u64()].to_f64() - cur - nxt).to_f32()
+            n -= 1u64
+            if n == 0u64 { break }
+            j += 2i64
+            cur = alpha * x[(j + 1i64).to_u64()].to_f64()
+            x[j.to_u64()] = (x[j.to_u64()].to_f64() - cur - nxt).to_f32()
+            n -= 1u64
+            j += 2i64
+        }
+    }
+}
+
+fn jpx_iterate(ll: JpxResData, hi: JpxResData, u0: u64, v0: u64, rev: bool) -> JpxResData {
+    let lw = ll.w
+    let lh = ll.h
+    let w = hi.w
+    let h = hi.h
+    let items = hi.items.clone()
+    let i: u64 = 0u64
+    while i < lh {
+        let l_base = i * 2u64 * w
+        let j: u64 = 0u64
+        while j < lw {
+            items[l_base + 2u64 * j] = ll.items[i * lw + j]
+            j += 1u64
+        }
+        i += 1u64
+    }
+    let buf_len = std.num.max<u64>(w, h) + 8u64
+    let buf: Vec<f32> = Vec.filled(buf_len, 0.0f32)
+    if w == 1u64 {
+        if (u0 & 1u64) != 0u64 {
+            let v: u64 = 0u64
+            while v < h { items[v] = items[v] * 0.5f32; v += 1u64 }
+        }
+    } else {
+        let v: u64 = 0u64
+        while v < h {
+            let base = v * w
+            let x: u64 = 0u64
+            while x < w { buf[4u64 + x] = items[base + x]; x += 1u64 }
+            jpx_extend(mut buf, 4u64, w)
+            jpx_filter(mut buf, 4u64, w, rev)
+            x = 0u64
+            while x < w { items[base + x] = buf[4u64 + x]; x += 1u64 }
+            v += 1u64
+        }
+    }
+    if h == 1u64 {
+        if (v0 & 1u64) != 0u64 {
+            let u: u64 = 0u64
+            while u < w { items[u] = items[u] * 0.5f32; u += 1u64 }
+        }
+    } else {
+        let u: u64 = 0u64
+        while u < w {
+            let y: u64 = 0u64
+            while y < h { buf[4u64 + y] = items[y * w + u]; y += 1u64 }
+            jpx_extend(mut buf, 4u64, h)
+            jpx_filter(mut buf, 4u64, h, rev)
+            y = 0u64
+            while y < h { items[y * w + u] = buf[4u64 + y]; y += 1u64 }
+            u += 1u64
+        }
+    }
+    JpxResData { w: w, h: h, items: items }
+}
+
+fn jpx_transform_calc(res: Vec<JpxResData>, u0: u64, v0: u64, rev: bool) -> JpxResData {
+    let ll = res[0].clone()
+    let i: u64 = 1u64
+    while i < res.len() {
+        ll = jpx_iterate(ll, res[i].clone(), u0, v0, rev)
+        i += 1u64
+    }
+    ll
+}
+
+fn jpx_decode_subband(mut st: JpxState, sid: u64, level_w: u64, level_h: u64, mut coeffs: Vec<f32>, delta: f64, mb: i64, rev: bool, seg_sym: bool, reset_prob: bool) {
+    let sub = st.subs[sid]
+    let x0 = sub.tbx0
+    let y0 = sub.tby0
+    let width = sub.tbx1 - sub.tbx0
+    let height = sub.tby1 - sub.tby0
+    if width == 0u64 || height == 0u64 { return }
+    let typ = sub.typ
+    let right: u64 = if typ == 1u8 || typ == 3u8 { 1u64 } else { 0u64 }
+    let bottom: u64 = if typ == 2u8 || typ == 3u8 { level_w } else { 0u64 }
+    let interleave = typ != 0u8
+    let ncb = sub.cb_ids.len()
+    let ci: u64 = 0u64
+    while ci < ncb {
+        let cbid = sub.cb_ids[ci]
+        ci += 1u64
+        let cb = st.cbs[cbid]
+        if cb.chunks.len() == 0u64 { continue }
+        let bw = cb.tbx1 - cb.tbx0
+        let bh = cb.tby1 - cb.tby0
+        if bw == 0u64 || bh == 0u64 { continue }
+        let total_len: u64 = 0u64
+        let total_passes: u64 = 0u64
+        for ch in cb.chunks { total_len += ch.1 - ch.0; total_passes += ch.2 }
+        if total_len == 0u64 { continue }
+        let encoded: Vec<u8> = Vec.with_capacity(total_len)
+        for ch in cb.chunks {
+            let s0 = std.num.min<u64>(ch.0, st.tile_data.len())
+            let s1 = std.num.min<u64>(ch.1, st.tile_data.len())
+            if s1 > s0 { encoded.push_bytes(st.tile_data[s0..s1]) }
+        }
+        let ar = jarith_new(encoded.view_of())
+        let bm = jpx_bm_new(bw, bh, typ, cb.zero_bits)
+        let pass_type: u64 = 2u64
+        let cp: u64 = 0u64
+        while cp < total_passes {
+            if pass_type == 0u64 { jpx_bm_sig_pass(mut bm, mut ar) }
+            else if pass_type == 1u64 { jpx_bm_refine_pass(mut bm, mut ar) }
+            else {
+                jpx_bm_cleanup_pass(mut bm, mut ar)
+                if seg_sym {
+                    let sym: u64 = 0u64
+                    for _ in 0..4u64 { sym = (sym << 1u32) | jarith_read_bit(mut ar, mut bm.ctx, 17u64).to_u64() }
+                    if sym != 10u64 { return }
+                }
+            }
+            if reset_prob {
+                bm.ctx[0] = 8u8; bm.ctx[17] = 92u8; bm.ctx[18] = 6u8
+                let z: u64 = 1u64
+                while z < 19u64 { if z != 17u64 && z != 18u64 { bm.ctx[z] = 0u8 }; z += 1u64 }
+            }
+            pass_type = (pass_type + 1u64) % 3u64
+            cp += 1u64
+        }
+        let offset = (cb.tbx0 - x0) + (cb.tby0 - y0) * width
+        let corr = if rev { 0.0 } else { 0.5 }
+        let pos: u64 = 0u64
+        let j: u64 = 0u64
+        while j < bh {
+            let row = offset / width
+            let level_off = 2u64 * row * (level_w - width) + right + bottom
+            let k: u64 = 0u64
+            while k < bw {
+                let m = bm.mag[pos]
+                if m != 0u32 {
+                    let n = (m.to_f64() + corr) * delta
+                    if bm.sign[pos] != 0u8 { n = -n }
+                    let nb = bm.bits[pos].to_i64()
+                    let pidx = if interleave { level_off + (offset << 1u32) } else { offset }
+                    let val: f64 = if rev && nb >= mb { n } else { n * (std.f64.pow(2.0, (mb - nb).to_f64())) }
+                    if pidx < coeffs.len() { coeffs[pidx] = val.to_f32() }
+                }
+                offset += 1u64
+                pos += 1u64
+                k += 1u64
+            }
+            offset += width - bw
+            j += 1u64
+        }
+    }
+}
+
+struct JpxTileOut {
+    w: u64,
+    h: u64,
+    ncomp: u64,
+    data: Vec<u8>,
+}
+
+fn jpx_transform_tile(mut st: JpxState, cidx: u64) -> JpxResData {
+    let comp = st.comps[cidx]
+    let levels = comp.cod.levels
+    let rev = comp.cod.reversible
+    let seg_sym = (comp.cod.block_style & 32u64) != 0u64
+    let reset_prob = (comp.cod.block_style & 2u64) != 0u64
+    let res_list: Vec<JpxResData> = Vec.with_capacity(levels + 1u64)
+    let sp_b: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= levels {
+        let rid = comp.res_ids[i]
+        let rw = st.res[rid].trx1 - st.res[rid].trx0
+        let rh = st.res[rid].try1 - st.res[rid].try0
+        let coeffs: Vec<f32> = Vec.filled(rw * rh, 0.0f32)
+        let nsub = st.res[rid].sub_ids.len()
+        let j: u64 = 0u64
+        while j < nsub {
+            let sid = st.res[rid].sub_ids[j]
+            let typ = st.subs[sid].typ
+            let sq = if !comp.qcd.scalar {
+                JpxSpqcd { epsilon: comp.qcd.spqcds[0].epsilon + (if i > 0u64 { (1i64 - i.to_i64()) } else { 0i64 }), mu: comp.qcd.spqcds[0].mu }
+            } else {
+                let s = comp.qcd.spqcds[sp_b]
+                sp_b += 1u64
+                s
+            }
+            let gain: i64 = if typ == 0u8 { 0i64 } else if typ == 3u8 { 2i64 } else { 1i64 }
+            let delta: f64 = if rev { 1.0 } else { std.f64.pow(2.0, (comp.precision + gain - sq.epsilon).to_f64()) * (1.0 + sq.mu.to_f64() / 2048.0) }
+            let mb: i64 = comp.qcd.guard.to_i64() + sq.epsilon - 1i64
+            jpx_decode_subband(mut st, sid, rw, rh, mut coeffs, delta, mb, rev, seg_sym, reset_prob)
+            j += 1u64
+        }
+        res_list.push(JpxResData { w: rw, h: rh, items: coeffs })
+        i += 1u64
+    }
+    jpx_transform_calc(res_list, comp.tcx0, comp.tcy0, rev)
+}
+
+fn jpx_transform_components(mut st: JpxState) -> Option<JpxTileOut> {
+    let ncomp = st.comps.len()
+    if ncomp == 0u64 { return .None }
+    let outs: Vec<JpxResData> = Vec.with_capacity(ncomp)
+    let c: u64 = 0u64
+    while c < ncomp {
+        outs.push(jpx_transform_tile(mut st, c))
+        c += 1u64
+    }
+    let base = outs[0].clone()
+    let count = base.items.len()
+    let out: Vec<u8> = Vec.filled(count * ncomp, 0u8)
+    let mct = st.comps[0].cod.mct
+    if mct && ncomp >= 3u64 {
+        let shift = st.comps[0].precision - 8i64
+        let factor = std.f64.pow(2.0, shift.to_f64())
+        let offset = 128.0 * factor + 0.5
+        let rev = st.comps[0].cod.reversible
+        let y0i = outs[0].items
+        let y1i = outs[1].items
+        let y2i = outs[2].items
+        let n = std.num.min<u64>(count, std.num.min<u64>(y0i.len(), std.num.min<u64>(y1i.len(), y2i.len())))
+        let j: u64 = 0u64
+        while j < n {
+            let y0 = y0i[j].to_f64() + offset
+            let y1 = y1i[j].to_f64()
+            let y2 = y2i[j].to_f64()
+            let rr: f64 = 0.0
+            let gg: f64 = 0.0
+            let bb: f64 = 0.0
+            if rev {
+                let g = y0 - std.f64.floor((y2 + y1) / 4.0) * 1.0
+                rr = (g + y2); gg = g; bb = (g + y1)
+            } else {
+                rr = y0 + 1.402 * y2
+                gg = y0 - 0.34413 * y1 - 0.71414 * y2
+                bb = y0 + 1.772 * y1
+            }
+            let di = j * ncomp
+            if di + 2u64 < out.len() {
+                out[di] = to_u8_sat(std.f64.floor(rr / factor))
+                out[di + 1u64] = to_u8_sat(std.f64.floor(gg / factor))
+                out[di + 2u64] = to_u8_sat(std.f64.floor(bb / factor))
+            }
+            j += 1u64
+        }
+        if ncomp == 4u64 {
+            let y3i = outs[3].items
+            let shift3 = st.comps[3].precision - 8i64
+            let factor3 = std.f64.pow(2.0, shift3.to_f64())
+            let offset3 = 128.0 * factor3 + 0.5
+            let n3 = std.num.min<u64>(count, y3i.len())
+            j = 0u64
+            while j < n3 {
+                let di = j * ncomp + 3u64
+                if di < out.len() { out[di] = to_u8_sat(std.f64.floor((y3i[j].to_f64() + offset3) / factor3)) }
+                j += 1u64
+            }
+        }
+    } else {
+        let cc: u64 = 0u64
+        while cc < ncomp {
+            let shift = st.comps[cc].precision - 8i64
+            let factor = std.f64.pow(2.0, shift.to_f64())
+            let offset = 128.0 * factor + 0.5
+            let items = outs[cc].items
+            let n = std.num.min<u64>(count, items.len())
+            let j: u64 = 0u64
+            while j < n {
+                let pos = j * ncomp + cc
+                if pos < out.len() { out[pos] = to_u8_sat(std.f64.floor((items[j].to_f64() + offset) / factor)) }
+                j += 1u64
+            }
+            cc += 1u64
+        }
+    }
+    .Some(JpxTileOut { w: base.w, h: base.h, ncomp: ncomp, data: out })
+}
+
+fn jpx_cod_parse(d: [u8], p: u64, end: u64) -> Option<JpxCod> {
+    if p + 10u64 > end { return .None }
+    let j = p
+    let scod = d[j].to_u64(); j += 1u64
+    let prog = d[j].to_u64(); j += 1u64
+    let layers = jxu16(d, j); j += 2u64
+    let mct = d[j] != 0u8; j += 1u64
+    let levels = d[j].to_u64(); j += 1u64
+    let xcb = (d[j] & 15u8).to_u64() + 2u64; j += 1u64
+    let ycb = (d[j] & 15u8).to_u64() + 2u64; j += 1u64
+    let bs = d[j].to_u64(); j += 1u64
+    let rev = d[j] != 0u8; j += 1u64
+    if (bs & 1u64) != 0u64 || (bs & 4u64) != 0u64 || (bs & 8u64) != 0u64 || (bs & 16u64) != 0u64 { return .None }
+    let precs: Vec<(u8, u8)> = Vec.with_capacity(8)
+    if (scod & 1u64) != 0u64 {
+        while j < end {
+            let b = d[j]; j += 1u64
+            precs.push(((b & 15u8), (b >> 4u8)))
+        }
+    }
+    .Some(JpxCod { scod: scod, progression: prog, layers: layers, mct: mct, levels: levels, xcb: xcb, ycb: ycb, block_style: bs, reversible: rev, precincts: precs })
+}
+
+fn jpx_qcd_parse(d: [u8], p: u64, end: u64) -> Option<JpxQcd> {
+    let j = p
+    if j >= end { return .None }
+    let sqcd = d[j].to_u64(); j += 1u64
+    let kind = sqcd & 0x1fu64
+    let scalar = kind != 1u64
+    let size: u64 = if kind == 0u64 { 8u64 } else { 16u64 }
+    let guard = sqcd >> 5u64
+    let spq: Vec<JpxSpqcd> = Vec.with_capacity(16)
+    while j < end {
+        if size == 8u64 {
+            let e = (d[j] >> 3u8).to_i64(); j += 1u64
+            spq.push(JpxSpqcd { epsilon: e, mu: 0i64 })
+        } else {
+            if j + 1u64 >= end { break }
+            let e = (d[j] >> 3u8).to_i64()
+            let mu = ((d[j] & 7u8).to_i64() * 256i64) | d[j + 1u64].to_i64()
+            j += 2u64
+            spq.push(JpxSpqcd { epsilon: e, mu: mu })
+        }
+    }
+    .Some(JpxQcd { scalar: scalar, guard: guard, spqcds: spq })
+}
+
+fn jpx_find_codestream(data: [u8]) -> [u8] {
+    if data.len() >= 2u64 && data[0] == 0xffu8 && data[1] == 0x4fu8 { return data }
+    let p: u64 = 0u64
+    while p + 8u64 <= data.len() {
+        let lbox = jxu32(data, p)
+        let tbox = jxu32(data, p + 4u64)
+        let hdr: u64 = 8u64
+        p += 8u64
+        if lbox == 1u64 && p + 8u64 <= data.len() {
+            lbox = jxu32(data, p) * 4294967296u64 + jxu32(data, p + 8u64)
+            p += 8u64; hdr += 8u64
+        }
+        if lbox == 0u64 { lbox = data.len() - p + hdr }
+        if lbox < hdr { break }
+        let dlen = lbox - hdr
+        if tbox == 0x6a703263u64 {
+            let e = std.num.min<u64>(p + dlen, data.len())
+            return data[p..e]
+        }
+        p += dlen
+    }
+    data
+}
+
+pub fn jpx_decode(data: [u8]) -> Option<JpxTileOut> {
+    let cs = jpx_find_codestream(data)
+    let d = cs
+    let n = d.len()
+    if n < 4u64 { return .None }
+    let xsiz: u64 = 0u64; let ysiz: u64 = 0u64; let xosiz: u64 = 0u64; let yosiz: u64 = 0u64
+    let xtsiz: u64 = 0u64; let ytsiz: u64 = 0u64; let xtosiz: u64 = 0u64; let ytosiz: u64 = 0u64
+    let comp_prec: Vec<(i64, bool, u64, u64)> = Vec.with_capacity(4)
+    let cod: Option<JpxCod> = .None
+    let qcd: Option<JpxQcd> = .None
+    let qcc: Vec<Option<JpxQcd>> = Vec.with_capacity(4)
+    let have_siz = false
+    let have_tile = false
+    let tile_data_start: u64 = 0u64
+    let tile_data_end: u64 = 0u64
+    let pos: u64 = 0u64
+    let guard: u64 = 0u64
+    while pos + 2u64 <= n && guard < 100000u64 {
+        guard += 1u64
+        let code = jxu16(d, pos)
+        pos += 2u64
+        if code == 0xff4fu64 { continue }
+        if code == 0xffd9u64 { break }
+        if code == 0xff90u64 {
+            if pos + 10u64 > n { break }
+            let psot = jxu32(d, pos + 4u64)
+            let part = d[pos + 8u64].to_u64()
+            let tile_idx = jxu16(d, pos + 2u64)
+            if tile_idx != 0u64 || part != 0u64 { return .None }
+            tile_data_end = pos - 2u64 + psot
+            have_tile = true
+            pos += jxu16(d, pos)
+            continue
+        }
+        if code == 0xff93u64 {
+            tile_data_start = pos
+            break
+        }
+        if pos + 2u64 > n { break }
+        let length = jxu16(d, pos)
+        if length < 2u64 || pos + length > n { break }
+        let data_start = pos + 2u64
+        let data_end = pos + length
+        if code == 0xff51u64 {
+            if pos + 42u64 > n { return .None }
+            xsiz = jxu32(d, pos + 4u64); ysiz = jxu32(d, pos + 8u64)
+            xosiz = jxu32(d, pos + 12u64); yosiz = jxu32(d, pos + 16u64)
+            xtsiz = jxu32(d, pos + 20u64); ytsiz = jxu32(d, pos + 24u64)
+            xtosiz = jxu32(d, pos + 28u64); ytosiz = jxu32(d, pos + 32u64)
+            let csiz = jxu16(d, pos + 36u64)
+            comp_prec.clear()
+            let q = pos + 38u64
+            let i: u64 = 0u64
+            while i < csiz && q + 2u64 < n {
+                let b = d[q]
+                comp_prec.push(((b & 0x7f).to_i64() + 1i64, (b & 0x80u8) != 0u8, d[q + 1u64].to_u64(), d[q + 2u64].to_u64()))
+                q += 3u64
+                i += 1u64
+            }
+            while qcc.len() < comp_prec.len() { qcc.push(.None) }
+            have_siz = true
+        } else if code == 0xff52u64 {
+            cod = jpx_cod_parse(d, data_start, data_end)
+            if cod is .None { return .None }
+        } else if code == 0xff5cu64 {
+            qcd = jpx_qcd_parse(d, data_start, data_end)
+        } else if code == 0xff5du64 {
+            let j = data_start
+            let csiz = comp_prec.len()
+            let cqcc = if csiz < 257u64 { let v = d[j].to_u64(); j += 1u64; v } else { let v = jxu16(d, j); j += 2u64; v }
+            if jpx_qcd_parse(d, j, data_end) is .Some(qv) {
+                while qcc.len() <= cqcc { qcc.push(.None) }
+                qcc[cqcc] = .Some(qv)
+            }
+        }
+        pos += length
+    }
+    if !have_siz || !have_tile || cod is .None || qcd is .None { return .None }
+    let codv = cod ?? JpxCod { scod:0, progression:0, layers:1, mct:false, levels:0, xcb:6, ycb:6, block_style:0, reversible:true, precincts:[] }
+    let qcdv = qcd ?? JpxQcd { scalar:true, guard:0, spqcds:[] }
+    if codv.progression != 0u64 { return .None }
+    let tile_w = xtsiz
+    let tile_h = ytsiz
+    if xtosiz + tile_w < xsiz || ytosiz + tile_h < ysiz { return .None }
+    let ncomp = comp_prec.len()
+    if ncomp == 0u64 || ncomp > 16u64 { return .None }
+    let st = JpxState { comps: [], res: [], subs: [], cbs: [], precs: [], tile_data: [] }
+    let c: u64 = 0u64
+    while c < ncomp {
+        let cp = comp_prec[c]
+        let tcx0 = jxceil(xosiz.to_i64(), cp.2.to_i64()).to_u64()
+        let tcy0 = jxceil(yosiz.to_i64(), cp.3.to_i64()).to_u64()
+        let tcx1 = jxceil(xsiz.to_i64(), cp.2.to_i64()).to_u64()
+        let tcy1 = jxceil(ysiz.to_i64(), cp.3.to_i64()).to_u64()
+        let qv = if c < qcc.len() && qcc[c] is .Some(_) { qcc[c].clone() ?? qcdv.clone() } else { qcdv.clone() }
+        st.comps.push(JpxComp { precision: cp.0, signed: cp.1, xrsiz: cp.2, yrsiz: cp.3, tcx0: tcx0, tcy0: tcy0, tcx1: tcx1, tcy1: tcy1, width: tcx1 - tcx0, height: tcy1 - tcy0, cod: codv.clone(), qcd: qv, res_ids: [] })
+        c += 1u64
+    }
+    c = 0u64
+    while c < ncomp {
+        let comp = st.comps[c].clone()
+        jpx_build_packets(mut st, comp, c)
+        c += 1u64
+    }
+    let t_end = std.num.min<u64>(tile_data_end, n)
+    if tile_data_start > t_end { return .None }
+    st.tile_data = Vec.with_capacity(t_end - tile_data_start)
+    st.tile_data.push_bytes(d[tile_data_start..t_end])
+    let bits = jxbits_new(st.tile_data.view_of())
+    let maxlev: u64 = 0u64
+    c = 0u64
+    while c < ncomp {
+        maxlev = std.num.max<u64>(maxlev, st.comps[c].cod.levels)
+        c += 1u64
+    }
+    let layers = codv.layers
+    let l: u64 = 0u64
+    while l < layers {
+        let r: u64 = 0u64
+        while r <= maxlev {
+            c = 0u64
+            while c < ncomp {
+                if r <= st.comps[c].cod.levels {
+                    let rid = st.comps[c].res_ids[r]
+                    let nprec = st.res[rid].num_prec
+                    let k: u64 = 0u64
+                    while k < nprec {
+                        jxbits_align(mut bits)
+                        if (st.comps[c].cod.scod & 2u64) != 0u64 && jxbits_skip_marker(mut bits, 0x91u64) { bits.pos += 4u64 }
+                        if jxbits_read(mut bits, 1u64) != 0u64 {
+                            jx_parse_packet(mut st, mut bits, l, r, c, k) ?? return .None
+                        }
+                        k += 1u64
+                    }
+                }
+                c += 1u64
+            }
+            r += 1u64
+        }
+        l += 1u64
+    }
+    jpx_transform_components(mut st)
+}

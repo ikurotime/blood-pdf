@@ -543,6 +543,7 @@ pub fn resolve_obj(data: [u8], mut doc: Doc, id: ObjId) -> ObjId fails { Error }
     fail .DepthLimitExceeded
 }
 
+@inline(always)
 priv fn locate_objstm_slot(
     data: [u8],
     mut doc: Doc,

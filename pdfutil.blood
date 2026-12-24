@@ -505,6 +505,23 @@ fn apply_filter(data: [u8], mut doc: pdf.Doc, name: str, parms_opt: Option<pdf.O
         if dec.len() > limit { fail .Bad { msg: "filter limit" } }
         return dec
     }
+    if name == "JBIG2Decode" {
+        let glob: Vec<u8> = []
+        match parms_opt {
+            .Some(pid) => match dget(data, mut doc, pid, "JBIG2Globals")? {
+                .Some(gid) => { glob = decode_stream(data, mut doc, gid, limit)? },
+                .None => {}
+            },
+            .None => {}
+        }
+        match jbig2_decode(glob.view_of(), cur.view_of()) {
+            .Some(out) => {
+                if out.len() > limit { fail .Bad { msg: "filter limit" } }
+                return out
+            },
+            .None => fail .Bad { msg: "JBIG2Decode failed" }
+        }
+    }
     if name == "DCTDecode" || name == "DCT" || name == "JPXDecode" {
         return cur
     }
@@ -516,6 +533,68 @@ pub fn decode_stream(data: [u8], mut doc: pdf.Doc, stream_id: pdf.ObjId, limit: 
     let rid = resolve(data, mut doc, stream_id)?
     let .Stream { dict, data_src, data_start, data_len } = pdf.arena_get(doc.arena, rid) else {
         fail .Bad { msg: "expected stream object" }
+    }
+    // Fast path for plain single FlateDecode content: inflate straight from the source slice
+    // (or mmap) without copying the compressed bytes into an intermediate Vec.
+    let fast_flate = false
+    match dget(data, mut doc, dict, "Filter")? {
+        .Some(fid) => {
+            let rfil = resolve(data, mut doc, fid)?
+            match pdf.arena_get(doc.arena, rfil) {
+                .Name(sp) => {
+                    let nm = pdf.span_to_str_lossy(data, doc.arena.pool.view_of(), doc.objstm_pool.view_of(), sp)
+                    if nm == "FlateDecode" || nm == "Fl" { fast_flate = true }
+                },
+                .Array { start, len } => {
+                    if len == 1u32 {
+                        let it = doc.arena.items()[start.to_u64()]
+                        let itr = resolve(data, mut doc, it)?
+                        match pdf.arena_get(doc.arena, itr) {
+                            .Name(sp) => {
+                                let nm = pdf.span_to_str_lossy(data, doc.arena.pool.view_of(), doc.objstm_pool.view_of(), sp)
+                                if nm == "FlateDecode" || nm == "Fl" { fast_flate = true }
+                            },
+                            _ => {}
+                        }
+                    }
+                },
+                _ => {}
+            }
+        },
+        .None => {}
+    }
+    if fast_flate {
+        match dget(data, mut doc, dict, "DecodeParms")? {
+            .None => {},
+            .Some(pid) => {
+                let rp = resolve(data, mut doc, pid)?
+                if !(pdf.arena_get(doc.arena, rp) is .Null) { fast_flate = false }
+            }
+        }
+    }
+    if fast_flate {
+        let raw: [u8] = match data_src {
+            .Main => {
+                if data_len > data.len() || data_start > data.len() - data_len { fail .Bad { msg: "stream bounds" } }
+                data[data_start..(data_start + data_len)]
+            },
+            .Pool => {
+                let p = doc.arena.pool.view_of()
+                if data_len > p.len() || data_start > p.len() - data_len { fail .Bad { msg: "stream bounds" } }
+                p[data_start..(data_start + data_len)]
+            },
+            .ObjStm => {
+                let p = doc.objstm_pool.view_of()
+                if data_len > p.len() || data_start > p.len() - data_len { fail .Bad { msg: "stream bounds" } }
+                p[data_start..(data_start + data_len)]
+            }
+        }
+        let hint = std.num.min<u64>(limit, data_len * 7u64 + 1024u64)
+        let opts = std.compress.deflate.Options { max_out: limit, max_blocks: 1_000_000u64, size_hint: hint }
+        let out: Vec<u8> = Vec.with_capacity(hint)
+        let _ = std.compress.deflate.inflate_zlib_into(raw, opts, mut out) catch { e => fail .Bad { msg: "FlateDecode failed: $e" } }
+        if out.len() > limit { fail .Bad { msg: "stream size limit" } }
+        return out
     }
     let cur = raw_slice(data, doc, data_src, data_start, data_len)
     let filter_id = dget(data, mut doc, dict, "Filter")?

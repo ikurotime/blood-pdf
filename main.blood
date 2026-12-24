@@ -17,32 +17,51 @@ fn run() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks }
         return 2u8
     }
     let path = args[0].clone()
-    let lado: u64 = std.num.parse_u64(args[1]) catch { std.Malformed { .. } => 1000u64, std.Overflow { .. } => 1000u64 }
-    let prefix = args[2].clone()
     emit("{\"paso\":\"motor\",\"nombre\":\"BloodPDF\",\"version\":\"0.1.0\"}\n")?
     let t0 = std.perf.now_ns()
-    let data = std.sys.Fs.read(path) catch { e => {
-        emit("{\"paso\":\"abrir\",\"error\":\"cannot read file\"}\n")?
-        return 1u8
-    } }
+    let opath = std.path.OsPath.from_str(path.clone())
+    let mapped_opt: Option<std.ReadMap> = try { .Some(std.sys.Fs.mmap_ro_os(opath)?) } catch { std.sys.IoError { .. } => .None }
+    match mapped_opt {
+        .Some(mapped) => {
+            defer { std.ReadMap.close(move mapped) catch { std.os.Errno { .. } => {} } }
+            let data: [u8] = std.ReadMap.view_of(mapped)
+            let rc = run_data(args, data, t0)?
+            rc
+        },
+        .None => {
+            let data = std.sys.Fs.read(path) catch { e => {
+                emit("{\"paso\":\"abrir\",\"error\":\"cannot read file\"}\n")?
+                return 1u8
+            } }
+            run_data(args, data.view_of(), t0)?
+        }
+    }
+}
+
+fn run_data(args: Vec<str>, data: [u8], t0: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError } {
+    let lado: u64 = std.num.parse_u64(args[1]) catch { std.Malformed { .. } => 1000u64, std.Overflow { .. } => 1000u64 }
+    let prefix = args[2].clone()
     let doc = pdf.parse_doc(data) catch { e => {
         emit("{\"paso\":\"abrir\",\"error\":\"${json_escape(pdf.format_pdf_error(e))}\"}\n")?
         return 1u8
     } }
-    let pages = pdf.collect_pages(data, mut doc) catch { e => {
+    let page_count = pdf.quick_page_count(data, mut doc) catch { e => {
         emit("{\"paso\":\"abrir\",\"error\":\"${json_escape(pdf.format_pdf_error(e))}\"}\n")?
         return 1u8
     } }
     let open_s = (std.perf.now_ns() - t0).to_f64() / 1_000_000_000.0
-    emit("{\"paso\":\"abrir\",\"s\":${fmt_fixed(open_s, 6)},\"paginas\":${pages.len()}}\n")?
+    emit("{\"paso\":\"abrir\",\"s\":${fmt_fixed(open_s, 6)},\"paginas\":$page_count}\n")?
     for ai in 3..args.len() {
         let n = std.num.parse_u64(args[ai]) catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
-        if n == 0u64 || n > pages.len() {
+        if n == 0u64 || n > page_count {
             emit("{\"paso\":\"pagina\",\"n\":$n,\"error\":\"page out of range\"}\n")?
             continue
         }
         let tp0 = std.perf.now_ns()
-        let page = pages[n - 1u64]
+        let page = pdf.page_at(data, mut doc, n - 1u64) catch { e => {
+            emit("{\"paso\":\"pagina\",\"n\":$n,\"error\":\"${json_escape(pdf.format_pdf_error(e))}\"}\n")?
+            continue
+        } }
         let geom = page_geometry(data, mut doc, page) catch { e => {
             emit("{\"paso\":\"pagina\",\"n\":$n,\"error\":\"${json_escape(Error.text(move e))}\"}\n")?
             continue
