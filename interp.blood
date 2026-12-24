@@ -3003,14 +3003,30 @@ fn try_fast_dot_ops(src: [u8], mut c: Canvas, st: GState, pos0: u64) -> (bool, u
     let hw = std.f64.abs(st.line_width * st.ctm.scale_factor()) * 0.5
     if hw <= 0.0 || hw > 2.0 { return (false, pos0) }
     let n = src.len()
-    let scol = state_stroke_color(st)
-    let fcol = state_fill_color(st)
+    let cached_same = c.dot_open
+        && !(st.fill_pattern is .Some(_)) && !(st.stroke_pattern is .Some(_))
+        && std.f64.to_bits(st.fill_alpha) == std.f64.to_bits(st.stroke_alpha)
+        && st.fill_cs.kind == st.stroke_cs.kind && st.fill_cs.ncomp == st.stroke_cs.ncomp
+        && st.fill_comps.len() == st.stroke_comps.len()
+        && std.f64.to_bits(c.dot_alpha) == std.f64.to_bits(st.stroke_alpha)
+        && c.dot_blend == st.blend
+    let cols_equal = cached_same
+    if cached_same {
+        let k = st.fill_comps.len()
+        let i = 0u64
+        while i < k {
+            if std.f64.to_bits(st.fill_comps[i]) != std.f64.to_bits(st.stroke_comps[i]) { cols_equal = false; break }
+            i += 1u64
+        }
+    }
+    let scol = if cols_equal { Color.new(c.dot_r, c.dot_g, c.dot_b) } else { state_stroke_color(st) }
+    let fcol = if cols_equal { Color.new(c.dot_r, c.dot_g, c.dot_b) } else { state_fill_color(st) }
     let salpha = st.stroke_alpha
     let falpha = st.fill_alpha
-    let same_col = std.f64.to_bits(scol.r) == std.f64.to_bits(fcol.r)
+    let same_col = cols_equal || (std.f64.to_bits(scol.r) == std.f64.to_bits(fcol.r)
         && std.f64.to_bits(scol.g) == std.f64.to_bits(fcol.g)
         && std.f64.to_bits(scol.b) == std.f64.to_bits(fcol.b)
-        && std.f64.to_bits(salpha) == std.f64.to_bits(falpha)
+        && std.f64.to_bits(salpha) == std.f64.to_bits(falpha))
     let det = std.f64.abs(st.ctm.a * st.ctm.d - st.ctm.b * st.ctm.c)
     let p = pos0
     let count: u64 = 0u64
