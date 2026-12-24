@@ -22,3 +22,5 @@ SOFTWARE.
 
 The files under pdfsrc/ are derived from anomalyco/blood's pkg/pdf (MIT License,
 Copyright (c) 2026 Anomaly) with local additions for encryption/decryption.
+
+Other third-party code, with its origin and license, is listed in TERCEROS.md.

@@ -1,0 +1,156 @@
+/// Fonts the document does not embed: the standard 14 and look-alikes, taken from the system.
+/// Nothing is read unless a page shows text in such a font.
+namespace bloodpdf
+
+/// Cache keys of system faces, clear of the object keys used by embedded fonts.
+priv const SYS_KEY_BASE: u64 = 0xffff_ff00u64
+
+priv const FAM_SANS: u64 = 0u64
+priv const FAM_SERIF: u64 = 1u64
+priv const FAM_MONO: u64 = 2u64
+priv const FAM_SYMBOL: u64 = 3u64
+priv const FAM_ZAPF: u64 = 4u64
+priv const FAM_JAPAN: u64 = 5u64
+priv const FAM_CHINA: u64 = 6u64
+priv const FAM_TAIWAN: u64 = 7u64
+priv const FAM_KOREA: u64 = 8u64
+
+/// /Flags bits of a font descriptor (ISO 32000-2, table 121).
+priv const FLAG_FIXED: i64 = 1i64
+priv const FLAG_SERIF: i64 = 2i64
+priv const FLAG_ITALIC: i64 = 64i64
+priv const FLAG_FORCE_BOLD: i64 = 262_144i64
+
+/// Key of the system face that best stands in for a font: family * 4 + italic * 2 + bold.
+/// The two low bits are those of `macStyle` in the `head` table.
+pub fn system_face_key(base_font: str, flags: i64) -> u64 {
+    let n = std.text.ascii_lower_str(base_font)
+    if n.contains("zapf") && n.contains("dingbat") { return SYS_KEY_BASE + FAM_ZAPF * 4u64 }
+    if n.contains("symbol") { return SYS_KEY_BASE + FAM_SYMBOL * 4u64 }
+    let sans = n.contains("sans") || n.contains("helvetica") || n.contains("arial") || n.contains("verdana") || n.contains("calibri")
+    let family = if n.contains("courier") || n.contains("mono") || n.contains("consol") || n.contains("menlo") { FAM_MONO }
+        else if sans { FAM_SANS }
+        else if n.contains("times") || n.contains("serif") || n.contains("roman") || n.contains("georgia") || n.contains("garamond") || n.contains("cambria") || n.contains("palatino") { FAM_SERIF }
+        else if (flags & FLAG_FIXED) != 0i64 { FAM_MONO }
+        else if (flags & FLAG_SERIF) != 0i64 { FAM_SERIF }
+        else { FAM_SANS }
+    let bold = n.contains("bold") || n.contains("black") || n.contains("heavy") || (flags & FLAG_FORCE_BOLD) != 0i64
+    let italic = n.contains("italic") || n.contains("oblique") || (flags & FLAG_ITALIC) != 0i64
+    SYS_KEY_BASE + family * 4u64 + (if italic { 2u64 } else { 0u64 }) + (if bold { 1u64 } else { 0u64 })
+}
+
+/// Key of the face for an Adobe character collection, by its /Ordering.
+pub fn wide_face_key(ordering: str) -> Option<u64> {
+    let family = if ordering.starts_with("Japan") { FAM_JAPAN }
+        else if ordering.starts_with("GB") { FAM_CHINA }
+        else if ordering.starts_with("CNS") { FAM_TAIWAN }
+        else if ordering.starts_with("Korea") || ordering.starts_with("KR") { FAM_KOREA }
+        else { return .None }
+    .Some(SYS_KEY_BASE + family * 4u64)
+}
+
+/// Files with Chinese, Japanese and Korean, best first for the family: macOS, then Linux.
+fn wide_face_paths(family: u64) -> Vec<str> {
+    let mac = if family == FAM_JAPAN { "ヒラギノ角ゴシック W3.ttc" }
+        else if family == FAM_CHINA { "Hiragino Sans GB.ttc" }
+        else if family == FAM_TAIWAN { "STHeiti Light.ttc" }
+        else { "AppleSDGothicNeo.ttc" }
+    [
+        "/System/Library/Fonts/${mac}",
+        "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+        "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf"
+    ]
+}
+
+/// Files that may hold a face, best first: macOS, then Liberation on Linux.
+fn system_face_paths(key: u64) -> Vec<str> {
+    let idx = key - SYS_KEY_BASE
+    let family = idx / 4u64
+    if family >= FAM_JAPAN { return wide_face_paths(family) }
+    if family == FAM_SYMBOL { return ["/System/Library/Fonts/Symbol.ttf"] }
+    if family == FAM_ZAPF { return ["/System/Library/Fonts/ZapfDingbats.ttf"] }
+    let mac = if family == FAM_SERIF { "Times" } else if family == FAM_MONO { "Courier" } else { "Helvetica" }
+    let lib = if family == FAM_SERIF { "Serif" } else if family == FAM_MONO { "Mono" } else { "Sans" }
+    let dir = std.text.ascii_lower_str(lib)
+    let styles: [str; 4] = ["Regular", "Bold", "Italic", "BoldItalic"]
+    let file = "Liberation${lib}-${styles[idx % 4u64]}.ttf"
+    [
+        "/System/Library/Fonts/${mac}.ttc",
+        "/usr/share/fonts/truetype/liberation/${file}",
+        "/usr/share/fonts/truetype/liberation2/${file}",
+        "/usr/share/fonts/liberation/${file}",
+        "/usr/share/fonts/liberation-${dir}/${file}"
+    ]
+}
+
+/// Start of the first face in a font file or collection with the given `macStyle` bits.
+fn face_offset(d: [u8], style: u64) -> u64 {
+    if rd_u32(d, 0u64) != 0x74746366u32 { return 0u64 }
+    let first = rd_u32(d, 12u64).to_u64()
+    for i in 0..std.num.min<u64>(rd_u32(d, 8u64).to_u64(), 64u64) {
+        let at = rd_u32(d, 12u64 + i * 4u64).to_u64()
+        let head = ttf_find_table(d, at, 0x68656164u32)
+        if head.0 != 0u64 && (rd_u16(d, head.0 + 44u64).to_u64() & 3u64) == style { return at }
+    }
+    first
+}
+
+/// The Noto CJK collection holds the same characters in the style of each region: JP, KR, SC, TC.
+fn noto_cjk_offset(d: [u8], key: u64) -> u64 {
+    let family = (key - SYS_KEY_BASE) / 4u64
+    let i = if family == FAM_KOREA { 1u64 } else if family == FAM_CHINA { 2u64 } else if family == FAM_TAIWAN { 3u64 } else { 0u64 }
+    if rd_u32(d, 0u64) != 0x74746366u32 || i >= rd_u32(d, 8u64).to_u64() { return face_offset(d, 0u64) }
+    rd_u32(d, 12u64 + i * 4u64).to_u64()
+}
+
+/// Face and glyph for a character: the preferred face first, then the one for its script.
+pub fn system_glyph(mut fc: FontCache, key: u64, uni: u64) -> (u64, u64) needs { std.sys.Fs } {
+    let script = if uni >= 0x3040u64 && uni < 0x3100u64 { FAM_JAPAN }
+        else if (uni >= 0xac00u64 && uni < 0xd7b0u64) || (uni >= 0x1100u64 && uni < 0x1200u64) { FAM_KOREA }
+        else if uni >= 0x2e80u64 { FAM_CHINA }
+        else { FAM_JAPAN }
+    let tries: [u64; 2] = [key, SYS_KEY_BASE + script * 4u64]
+    for i in 0..2u64 {
+        let k = tries[i]
+        if !load_system_face(mut fc, k) { continue }
+        let g = match fc.ttfs.get_view(k) { .Some(ttf) => ttf_unicode_gid(ttf, uni), .None => 0u64 }
+        if g != 0u64 { return (k, g) }
+    }
+    (key, 0u64)
+}
+
+/// Load a system face into the font cache. False when the system has none.
+pub fn load_system_face(mut fc: FontCache, key: u64) -> bool needs { std.sys.Fs } {
+    if fc.ttfs.contains(key) { return true }
+    if fc.missing_faces.contains(key) { return false }
+    for path in system_face_paths(key) {
+        let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => continue }
+        let at = if path.contains("NotoSansCJK") { noto_cjk_offset(bytes.view_of(), key) } else { face_offset(bytes.view_of(), (key - SYS_KEY_BASE) % 4u64) }
+        if ttf_from_bytes(move bytes, at) is .Some(ttf) {
+            if ttf.glyf_off == 0u64 {
+                let .Some(cff) = parse_cff(sfnt_cff_table(ttf.data.clone(), at)) else { continue }
+                fc.cffs.insert(key, cff)
+            }
+            fc.ttfs.insert(key, ttf)
+            return true
+        }
+    }
+    fc.missing_faces.insert(key, true)
+    false
+}
+
+/// Glyph for a Unicode value, trying the twin code points fonts disagree on.
+pub fn ttf_unicode_gid(ttf: Ttf, u: u64) -> u64 {
+    let g = ttf_cmap_gid(ttf, ttf.cmap_uni, u)
+    if g != 0u64 { return g }
+    let twins: [(u64, u64); 6] = [(0xb5u64, 0x3bcu64), (0x2206u64, 0x394u64), (0x3a9u64, 0x2126u64), (0xa0u64, 0x20u64), (0xadu64, 0x2du64), (0x2215u64, 0x2044u64)]
+    for i in 0..6u64 {
+        if twins[i].0 == u { return ttf_cmap_gid(ttf, ttf.cmap_uni, twins[i].1) }
+        if twins[i].1 == u { return ttf_cmap_gid(ttf, ttf.cmap_uni, twins[i].0) }
+    }
+    0u64
+}

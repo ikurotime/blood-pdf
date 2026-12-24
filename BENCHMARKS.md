@@ -1,69 +1,60 @@
 # Benchmarks de BloodPDF vs PDF arena
 
-Datos oficiales de la última ronda publicada en <https://pdf-arena.com/> (34 lectores, 33 medidos en
-conformidad/real/estabilidad; **Apple M1 Pro, 32 GB**, semilla `524751867`, lado `1008`, límite
-`90 s`). Las medidas propias se repitieron con el mismo corpus y adaptador de la arena en esta
-máquina **Apple M3 Pro, 18 GB** (los tiempos no son exactamente comparables; sí los estados y órdenes
-de magnitud).
+Medidas propias de la versión **0.2.0**, del 24 de diciembre de 2026, en un **Apple M3 Pro, 18 GB**, con el adaptador oficial,
+semilla `524751867`, lado `1008` y límite de `90 s`; cada tiempo es la mediana de tres rondas. Como referencia van los últimos tiempos oficiales de
+[KriptaPDF](https://pdf-arena.com/), uno de los más rápidos, que son de un **Apple M1 Pro, 32 GB** y con
+otra semilla: sirven para ver el orden de magnitud, no para comparar al milímetro.
 
 ## 1. Peso
 
-- **Binario:** `bloodpdf` = **1,34 MB**; solo enlaza `/usr/lib/libSystem.B.dylib`.
-- **RSS en conformidad (56 pruebas):** mediana **13,6 MB**, máximo **18,5 MB**.
-- **RSS en estabilidad (37 casos + fuzz):** mediana **~12 MB**, máximo **~0,7 GB**.
-- **RSS en monstruos (16 sesiones):** mediana **~438 MB**, máximo **~5,8 GB** (`gigapixel`, imagen
-  descomprimida de 6,4 GB + fichero en memoria; hasta ~7,2 GB según caché del sistema).
+- **Binario:** `bloodpdf` = **2,2 MB**; solo enlaza `/usr/lib/libSystem.B.dylib`.
+- **RSS en monstruos (16 sesiones):** mediana **~316 MB**, máximo **~2,7 GB** (`gigapixel`, un PDF de 2,3 GB).
 
-## 2. Conformidad (amplitud de features)
+## 2. Conformidad
 
-**BloodPDF: 56/56** (medido con `medir/conformidad.py`, 1,61 s en total, mediana 27 ms/prueba).
+**68/68** con las pruebas de la arena en el commit `3edd24f`, y también con otras tres semillas.
 
-- **Empata en el puesto 1 con 10 lectores de 33** (BloodPDF, centollo, churro, ghostscript, legio,
-  parrocha, reader-core, solstice, teseo, xpdf, zigzagpdf).
-- Por delante de MuPDF/PDFium/Poppler/Sumatra (55/56), pdf.js/PDFKit/Quijote/Sioyek (54/56),
-  Anacleto/goPDF (43/56), GoodhartPDF (36/56), etc.
+**Páginas corrientes: 176 de 224** (semilla `402452097`; la 0.1.0 acertaba 78 de las 200 que había entonces).
+Fallan sobre todo las líneas de puntos redondos, los degradados que usan un tramo de su función, las mallas
+recortadas y los escaneos enormes.
 
-## 3. Estabilidad (PDFs hostiles + 150 fuzz)
+## 3. Estabilidad
 
-**BloodPDF: 37/37 `aguanta` + fuzz 150/150 sin cierres, cuelgues, memoria ni sanitizer.**
-(mediana 18 ms, máximo 1,94 s; `medir/estabilidad.py`).
-
-- **Uno de los 11 lectores de 33 con estabilidad perfecta**.
+- **PDFs hostiles:** 74/74.
+- **Fuzzing de la arena:** 150/150 sin cierres, cuelgues, fallos de memoria ni avisos del sanitizer.
+- **Fuzzing propio:** 7.500 PDFs con bytes cambiados al azar, 24.000 funciones PostScript aleatorias y 600
+  fuentes corruptas, sin cierres ni cuelgues.
+- **Límite conocido:** una función PostScript enorme (del tamaño de `enigma`) y dañada se evalúa por el camino
+  general y puede tardar minutos. Tampoco es rápido un contenido de varios MB que, por un byte dañado, se lee
+  entero como texto.
 
 ## 4. Monstruos (portada, lado 1008, límite oficial 90 s)
 
-Tiempos locales medidos en esta máquina (**Apple M3 Pro, 18 GB**) con el adaptador oficial; la columna
-"Mejor del resto" procede de la última ronda oficial (**Apple M1 Pro, 32 GB**, semilla `524751867`).
+| Prueba | 0.1.0 | BloodPDF (local, M3 Pro) | KriptaPDF (oficial, M1 Pro) |
+|---|---:|---:|---:|
+| `gigapixel` | 17,64 s | **2,14 s** | 1,22 s |
+| `malla` | 0,68 s | **0,27 s** | 0,11 s |
+| `infinito` portada | 0,16 s | **0,11 s** | 0,13 s |
+| `infinito` aleatoria | 1,16 s | **0,28 s** | 0,13 s |
+| `infinito` honda | 0,94 s | **0,24 s** | 0,12 s |
+| `babel` portada | 0,02 s | **0,04 s** | 0,01 s |
+| `babel` zoom (p2) | 0,53 s | **0,35 s** | 0,05 s |
+| `guiones` | 0,04 s | **0,04 s** | 0,01 s |
+| `abismo` | 2,83 s | **0,83 s** | 0,28 s |
+| `ovillo` | 0,27 s | **1,63 s** | 0,17 s |
+| `fractal` | 0,32 s | **0,17 s** | 0,03 s |
+| `oraculo` | 0,50 s | **0,09 s** | 0,04 s |
+| `firmamento` | 1,21 s | **0,04 s** | 0,02 s |
+| `enigma` | 2,75 s | **1,05 s** | 0,26 s |
+| `cebolla` | 0,28 s | **0,28 s** | 0,12 s |
+| `helipuerto` | 2,90 s | **0,67 s** | 0,21 s |
 
-| Prueba | BloodPDF (local) | Mejor del resto (oficial) |
-|---|---:|---:|
-| `gigapixel` | **ok ~13,7–15,9 s** | 8,83 s (laminapdf) |
-| `malla` | **ok 2,75 s** | 0,124 s (goodhartpdf) |
-| `infinito` portada | **ok 1,21 s** (abrir 1,06 s) | 0,007 s (parrocha/kriptapdf) |
-| `infinito` aleatoria | **ok 1,21 s** | — |
-| `infinito` honda | **ok 1,15 s** | — |
-| `babel` portada | **ok 0,03 s** | 0,004 s (galgo) |
-| `babel` zoom (p2) | **ok 0,72 s** | 0,012 s (cotapdf) |
-| `guiones` | **ok 0,35 s** | 0,002 s (quijote) |
-| `abismo` | **ok 3,73 s** | 0,368 s (kriptapdf) |
-| `ovillo` | **ok 1,57 s** | 0,196 s (kriptapdf) |
-| `fractal` | **ok 0,30 s** (testigo bien, diff 1,81) | 0,012 s (kriptapdf) |
-| `oraculo` | **ok 0,83 s** (diff 0,36) | 0,109 s (zigzagpdf) |
-| `firmamento` | **ok 1,94 s** (diff 0,00) | 0,059 s (zigzagpdf) |
-| `enigma` | **ok 4,54 s** (diff 0,00) | 5,143 s (kriptapdf) |
-| `cebolla` | **ok 2,73 s** (diff 1,39) | 0,513 s (zigzagpdf) |
-| `helipuerto` | **ok 4,18 s** (diff 1,26) | 0,996 s (galgo) |
+Las 16 sesiones terminan (`ok`), con una mediana de **0,27 s** por sesión (en la 0.1.0, 0,61 s). KriptaPDF sigue
+por delante en casi todas.
 
-Todos los testigos de la arena pasan (`fractal`, `gigapixel`, `abismo`, `babel`, `guiones`, `ovillo`,
-`helipuerto`).
-
-Resumen de las 16 sesiones de monstruos:
-
-| | `ok` | `na` | `límite` | `error` | mediana página `ok` | RSS mediana | RSS máx |
-|---|---|---|---|---|---|---|---|
-| **BloodPDF** | **16** | 0 | 0 | 0 | **1,19 s** | ~438 MB | ~5,8 GB |
-| Mejor lector (zigzagpdf, oficial) | 16 | 0 | 0 | 0 | 0,227 s | 57 MB | 1.998 MB |
-| Mediana de los 33 (oficial) | 5 | 5 | 5 | 0 | ~16 s | 154 MB | 3.830 MB |
+Dos tiempos de la 0.1.0 no son comparables, porque el dibujo estaba mal: `babel` salía a otra escala y el
+`ovillo` perdía figuras y tonos. Diferencia media con la respuesta exacta de la arena, de 0 a 255: `babel`
+57,7 → 5,1 (portada) y 63,7 → 3,7 (zoom); `ovillo` (el de la arena en `5d8455e`), 22,4 → 1,0.
 
 ## 5. Progresión de optimización
 
@@ -77,7 +68,7 @@ Resumen de las 16 sesiones de monstruos:
   saltados, parser numérico directo y despacho de operadores de un carácter.
 - **Pase 4:** `cebolla` → **ok**: clips por runs por fila, pintado diferido, cobertura parcial exacta,
   píxeles interiores directos y salto de operadores neutros. **12/16 ok**.
-- **Pase 5 (actual):**
+- **Pase 5:**
   - **`fractal` → ok 0,30 s**: caché de texturas de Form XObject aislado (mínimo 64 px), muestreo
     bilineal premultiplicado y modos de fusión ISO 32000 completos (`Difference`, `Luminosity`,
     `SetLum`/`ClipColor`); corrección de `sin`/`cos` PostScript en grados y de la entrada de sombreado
@@ -122,13 +113,36 @@ Resumen de las 16 sesiones de monstruos:
   irreversible y composición a 8 bits. Validado con PDFs reales de pdf.js (`jpx_subsampling`,
   `jpx_numcomps`, `jp2k-resetprob`, `perf_codecs_jpx`).
 
+- **Pase 10:** robustez. Un elemento dañado se salta y el resto de la página se dibuja (`omitidos`); los
+  streams Flate cortados se aprovechan hasta donde llegan; JBIG2 comprueba tamaños y recuentos antes de
+  reservar memoria (antes, un fichero corrupto podía dejarlo colgado). El recorte de un formulario ya no
+  sigue activo después de él. Fuentes sin incrustar, también las asiáticas, con las del sistema.
+
+- **Pase 11:** paralelismo donde todo iba en un solo hilo. Salvo en `gigapixel`, el dibujo es el mismo
+  píxel a píxel que antes; en `abismo` cambian además unos rótulos que antes eran cajas grises.
+  - **`parflate`:** inflado Deflate en paralelo por zonas, para contenidos, mallas e imágenes grandes.
+  - **`bigimage` (`gigapixel`):** reduce promediando en vez de tomar el vecino más próximo; la diferencia media
+    con la referencia exacta pasa de 5,95 a 0,25.
+  - **`vecrun` (`helipuerto`, `abismo`):** lee a trozos el contenido vectorial largo y lo pinta por bandas.
+  - **`dots`, `fastfunc` (`firmamento`, `oraculo`, `enigma`):** puntos por lotes y mapas iterados en paralelo.
+  - **`pageindex` (`infinito`), patrones (`babel`) y sombreados (`fractal`):** índice compacto de árboles de
+    páginas profundos, patrones anidados limitados a lo que se ve y colores de sombreado en paralelo.
+  - **Fallos corregidos de paso:** un exponente enorme (`1e9999999999`) colgaba el lector, `1 100 bitshift` en una
+    función lo cerraba, la pila PostScript crecía sin límite y el texto con tamaño negativo salía como una caja.
+
+- **Pase 12 (0.2.0, actual):** lo que anotó la revisión de la arena sobre la 0.1.0.
+  - **Mosaicos:** la matriz parte de la página o del formulario, no del `cm` del momento; los huecos dejan ver el
+    fondo; hay mosaicos sin color propio, celdas que se solapan y celdas menores que un píxel, con su color medio.
+  - **Sin recursión infinita:** los mosaicos, máscaras y letras Type3 que se usan a sí mismos se cortan.
+  - **Atajos que no comprobaban todo:** los recortes seguidos (`q … W n … Q`) ya no se anidan, y un path de más de
+    200.000 segmentos solo va por la ruta de agujas si todo son agujas; antes podía perder figuras o pedir 185 GB.
+  - **Mallas** con 0 bits por vértice: ya no se quedan en un bucle.
+
 ## 6. Siguientes pasos para el #1
 
-1. **`gigapixel`:** inflado/zlib en streaming o acelerado (GPU/FFI) y reducción por bandas para bajar
-   de ~14 s y ~6 GB; hoy el cuello es el inflado puro en Blood.
-2. **`enigma` / `firmamento`:** más ILP/SIMD (4–8 grupos de píxeles) y reducción modular con tablas
-   por bloque; objetivo ~2–3 s.
-3. **`malla`:** rasterizar la malla por interpolación directa en pantalla en vez de 18 M de triángulos.
-4. **`cebolla` / `abismo` / `helipuerto`:** fast paths geométricos por lotes y paralelismo de filas.
-5. **PDFs reales:** contornos CFF/Type1 reales, métricas de las 14 fuentes estándar y ajustes finos de
-   transparencias y filtros raros (JPX/JBIG2).
+1. **Páginas corrientes:** los 48 fallos que quedan; pesan más que cualquier tiempo.
+2. **`gigapixel`:** solapar las fases de inflado y de filtros PNG, que hoy se esperan entre sí.
+3. **`enigma`:** más grupos de píxeles por bloque; es puro cálculo en todos los núcleos.
+4. **`abismo` / `helipuerto`:** repartir mejor las bandas y bajar la memoria.
+5. **`babel` zoom / `fractal`:** capas del tamaño de lo visible, no de la página entera.
+6. **Evaluador PostScript general:** compilar los programas a una forma compacta, sin pila por elementos.

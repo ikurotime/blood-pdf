@@ -1,0 +1,36 @@
+/// Tests of the compact index of the page tree.
+namespace pdf
+
+test "tree nodes are summed up from their dictionaries" {
+    let src = std.bytes.of_str("<</Type/Pages/Count 12/Kids[ 7 0 R 9 0 R ]/MediaBox[0 0 1 1]/Parent 3 0 R>>")
+    let n = read_tree_node(src, 0u64, src.len())
+    assert n.kid0 == 7u32 && n.kid1 == 9u32 && n.count == 12u32
+    assert n.flags == NODE_PAGES | NODE_MEDIABOX | (2u32 << NODE_KIDS_AT)
+    let page = std.bytes.of_str("<< /Rotate 90 /Parent 3 0 R /Type /Page /Contents 4 0 R >>")
+    assert read_tree_node(page, 0u64, page.len()).flags == NODE_PAGE | NODE_ROTATE
+    // More children than fit, no count, or another kind of object: not for the index.
+    for odd in ["<</Type/Pages/Count 3/Kids[1 0 R 2 0 R 3 0 R]>>", "<</Type/Pages/Kids[1 0 R]>>", "<</Type/Font>>", "[1 2]", "<</Type/Pages/Count 1/Kids[1 0 R"] {
+        let b = std.bytes.of_str(odd)
+        assert (read_tree_node(b, 0u64, b.len()).flags & NODE_ODD) != 0u32
+    }
+}
+
+test "the way down the index reaches every page" {
+    // 0 = [page 1, node 2]; 2 = [node 3, page 4]; 3 = [page 5, page 6]
+    let page = TreeNode { kid0: 0u32, kid1: 0u32, count: 0u32, flags: NODE_PAGE }
+    let two = NODE_PAGES | (2u32 << NODE_KIDS_AT)
+    let nodes = [
+        TreeNode { kid0: 1u32, kid1: 2u32, count: 4u32, flags: two | NODE_KID1_PAGES | NODE_MEDIABOX },
+        page,
+        TreeNode { kid0: 3u32, kid1: 4u32, count: 3u32, flags: two | NODE_KID0_PAGES },
+        TreeNode { kid0: 5u32, kid1: 6u32, count: 2u32, flags: two | NODE_ROTATE },
+        page, page, page
+    ]
+    let want = [1u32, 5u32, 6u32, 4u32]
+    for i in 0..4u64 {
+        let .Some((place, above)) = tree_descend(nodes, 0u32, i) else { assert false; return }
+        assert place == want[i]
+        assert above.len() == if i == 1u64 || i == 2u64 { 2u64 } else { 1u64 }
+    }
+    assert tree_descend(nodes, 0u32, 4u64) is .None
+}

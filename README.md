@@ -8,7 +8,7 @@
 </p>
 
 BloodPDF nació para competir en [PDF arena](https://pdf-arena.com/), donde los lectores se miden con
-PDFs pensados para tumbarlos. Es un único binario de 1,3 MB que en macOS solo enlaza con la librería
+PDFs pensados para tumbarlos. Es un único binario de 2,2 MB que en macOS solo enlaza con la librería
 del sistema.
 
 El logo también es suyo: la mitad derecha de la gota y las letras «pdf» son los píxeles que devuelve
@@ -29,7 +29,7 @@ El último comando dibuja la página 1 del logo, con el lado mayor a 1000 px, en
 Por la salida estándar va contando lo que hace, un JSON por línea:
 
 ```json
-{"paso":"motor","nombre":"BloodPDF","version":"0.1.0"}
+{"paso":"motor","nombre":"BloodPDF","version":"0.2.0"}
 {"paso":"abrir","s":0.000044,"paginas":1}
 {"paso":"pagina","n":1,"s":0.001510,"pt":[810.000,180.000],"px":[1000,222]}
 ```
@@ -40,7 +40,9 @@ Para tus propios PDFs, pide las páginas que quieras de una vez:
 ./bloodpdf fichero.pdf LADO_PX PREFIJO PAGINA [PAGINA...]
 ```
 
-Si una página falla, su línea trae un campo `error` y el resto se dibuja igual.
+Si un elemento de la página está dañado (una imagen, una fuente, una orden), se salta y el resto se
+dibuja. La línea lo cuenta: `"omitidos":1,"motivo":"JBIG2Decode failed"`. Si falla la página entera,
+trae un campo `error` y las demás páginas se dibujan igual.
 
 ## Resultados en la arena
 
@@ -48,13 +50,13 @@ Medidos en local con el adaptador de la arena, en un Apple M3 Pro con 18 GB:
 
 | Prueba | Qué mide | Resultado |
 |---|---|---|
-| Conformidad | Funciones del estándar que dibuja bien | 56 de 56 |
-| Estabilidad | PDFs maliciosos que aguanta sin caerse | 37 de 37 |
+| Conformidad | Funciones del estándar que dibuja bien | 68 de 68 |
+| Estabilidad | PDFs maliciosos que aguanta sin caerse | 74 de 74 |
 | Fuzzing | Ficheros corruptos al azar que aguanta | 150 de 150 |
-| Monstruos | Sesiones extremas que termina a tiempo | 16 de 16 |
+| Páginas corrientes | Páginas normales que salen como en los lectores de referencia | 176 de 224 |
+| Monstruos | Sesiones extremas que termina a tiempo | 16 de 16, con una mediana de 0,27 s |
 
-La conformidad corresponde al corpus del 22 de diciembre de 2026. El día 23 la arena añadió doce
-pruebas, siete de ellas de JBIG2, que BloodPDF ya decodifica.
+Medido el 24 de diciembre de 2026, con las pruebas de la arena en el commit `3edd24f`.
 
 Terminar no es ganar: en casi todos los monstruos hay lectores más rápidos. Los tiempos, la memoria y
 la comparación con el resto están en [BENCHMARKS.md](BENCHMARKS.md).
@@ -66,18 +68,25 @@ la comparación con el resto están en [BENCHMARKS.md](BENCHMARKS.md).
 - **Dibujo:** sombreados de los tipos 1 a 7, patrones, guiones, recortes, transparencia, todos los
   modos de fusión ISO 32000 y máscaras suaves; imágenes de 1 bit con relleno de fila correcto.
 - **Texto:** TrueType, CFF/Type1 incrustadas y Type0 con contornos reales, Type3 y CMaps embebidos;
-  las 14 fuentes estándar usan sus métricas AFM y codificaciones.
+  las letras acentuadas compuestas, los mapas de caracteres de TrueType y las 14 fuentes estándar.
+- **Fuentes sin incrustar:** se dibujan con las del sistema (Helvetica, Times, Courier, Symbol y
+  ZapfDingbats en macOS; Liberation en Linux), que solo se leen si la página las usa. También el chino,
+  el japonés y el coreano, en horizontal y en vertical (en Linux, con Noto CJK o WenQuanYi).
 - **Documento:** capas opcionales, anotaciones con apariencia propia, CropBox y cifrado RC4 y AES-128.
 
 ## Qué le falta
 
-- **Tipografía fina:** las 14 fuentes estándar sin incrustar se siguen dibujando como cajas (con sus
-  métricas reales), y algunos detalles avanzados de CFF/Type1 (seac, flex de Type1) son aproximados.
+- **Páginas corrientes:** salen mal las líneas de puntos redondos, los degradados que usan solo un tramo de su
+  función y parte de las mallas recortadas y de los escaneos enormes. Es lo que más puntos cuesta en la arena.
+- **Fuentes de reserva:** si el sistema no tiene la fuente, el texto sale como cajas. Pasa lo mismo con
+  las fuentes asiáticas sin incrustar que usan códigos antiguos (GBK, Shift-JIS…) o no traen `ToUnicode`.
+- **Linux:** las rutas de fuentes de Linux están puestas, pero sin probar.
+- **Tipografía fina:** algunos detalles avanzados de CFF/Type1 (seac, flex de Type1) son aproximados.
 - **JPEG 2000:** casos avanzados como múltiples tiles/partes, órdenes de progresión distintos de LRCP o `COC`.
 - **Contraseñas:** no abre documentos que pidan contraseña de usuario.
 - **Transparencia:** los grupos no aislados con mezclas complejas pueden salir mal.
-- **Memoria:** las imágenes Flate enormes se decodifican en streaming y se reducen por filas, sin
-  materializar los gigabytes descomprimidos.
+- **Memoria:** los PDFs más extremos pasan de 2 GB de memoria residente, aunque las imágenes Flate enormes
+  se reducen por zonas sin materializar los gigabytes descomprimidos.
 - **Extracción de texto:** solo dibuja, no copia ni busca.
 
 ## Cómo está hecho
@@ -88,8 +97,10 @@ Un PDF recorre el código en este orden:
 |---|---|
 | [`main.blood`](main.blood) | Lee los argumentos, emite el JSON y escribe los PPM |
 | [`pdfsrc/`](pdfsrc) | Analiza el fichero: objetos, tablas xref, páginas y descifrado |
-| [`pdfutil.blood`](pdfutil.blood), [`ccitt.blood`](ccitt.blood) | Descomprimen los streams |
+| [`pdfutil.blood`](pdfutil.blood), [`parflate.blood`](parflate.blood), [`ccitt.blood`](ccitt.blood) | Descomprimen los streams; `parflate` infla los grandes en paralelo |
 | [`interp.blood`](interp.blood) | Ejecuta el contenido de la página: estado gráfico, texto, imágenes y capas |
+| [`vecrun.blood`](vecrun.blood), [`dots.blood`](dots.blood), [`bigimage.blood`](bigimage.blood) | Atajos en paralelo para el contenido vectorial muy largo, los puntos sueltos y las imágenes gigantes |
+| [`sysfonts.blood`](sysfonts.blood), [`glyphnames.blood`](glyphnames.blood) | Buscan en el sistema las fuentes que el PDF no trae |
 | [`func.blood`](func.blood), [`fastfunc.blood`](fastfunc.blood) | Evalúan funciones PDF, colores y sombreados; `fastfunc` acelera con SIMD las PostScript más pesadas |
 | [`raster.blood`](raster.blood) | Convierte los trazados en píxeles, en bandas paralelas, y compone la transparencia |
 
@@ -140,4 +151,5 @@ blood lint *.blood pdfsrc/*.blood pdfsrc/parse/*.blood
 
 ## Licencia
 
-[MIT](LICENSE). `pdfsrc/` deriva de `pkg/pdf`, © 2026 Anomaly, también con licencia MIT.
+[MIT](LICENSE). Hay partes que vienen de `pkg/pdf` (MIT), pdf.js (Apache-2.0) y Anacleto (MIT): están
+en [TERCEROS.md](TERCEROS.md).

@@ -1,0 +1,228 @@
+/// Runs of dots and tiny shapes of one colour: each one only adds its area to the pixel it falls on, so long
+/// runs are read in pieces, in parallel, and the pieces added together.
+namespace bloodpdf
+
+/// What the dots look like in the current state.
+@derive(Copy)
+struct DotPen {
+    ctm: Matrix,
+    /// Half the line width, in pixels.
+    hw: f64,
+    det: f64,
+    line_cap: u8,
+    w: u64,
+    h: u64,
+    strokes: bool,
+    fills: bool
+}
+
+/// Area of a short stroke. Without any length, only round ends paint.
+@inline(always)
+fn dot_stroke_area(line_cap: u8, hw: f64, len: f64) -> f64 {
+    let ends = if line_cap == 1u8 { std.f64.PI * hw * hw } else if line_cap == 2u8 && len > 0.0 { 4.0 * hw * hw } else { 0.0 }
+    ends + 2.0 * hw * len
+}
+
+/// Covered area by pixel, and the pixels it has touched.
+struct DotSheet { cov: Vec<f32>, active: Vec<u32> }
+
+struct DotPiece { from: u64, to: u64, end: u64, sheet: DotSheet }
+
+const DOT_PIECE: u64 = 2_097_152u64
+/// Most memory for the sheets of the pieces, in pixels.
+const DOT_MAX_PIXELS: u64 = 67_108_864u64
+
+@inline(always)
+@overflow(wrap)
+fn dot_mark(mut s: DotSheet, pen: DotPen, x: f64, y: f64, area: f64) {
+    if !(area > 0.0 && x >= 0.0 && y >= 0.0 && x < pen.w.to_f64() && y < pen.h.to_f64()) { return }
+    let pi = y.to_u64() * pen.w + x.to_u64()
+    if s.cov[pi] == 0.0f32 { s.active.push(pi.to_u32()) }
+    s.cov[pi] += clamp01(area).to_f32()
+}
+
+@inline(always)
+fn dot_ws(src: [u8], at: u64) -> u64 {
+    let i = at
+    if i < src.len() && src[i] == ' ' { i += 1u64 }
+    if i < src.len() && src[i] > ' ' && src[i] != '%' { return i }
+    skip_ws(src, i)
+}
+
+/// Number starting at `at`, which may not hold one: then the position does not move.
+@inline(always)
+@overflow(wrap)
+fn dot_number(src: [u8], at: u64) -> (f64, u64) {
+    let n = src.len()
+    let i = at
+    if i < n && (src[i] == '-' || src[i] == '+') { i += 1u64 }
+    let first = i
+    let v = 0u64
+    while i < n && src[i] >= '0' && src[i] <= '9' { v = v * 10u64 + (src[i] - '0').to_u64(); i += 1u64 }
+    let digits = i - first
+    if digits > 0u64 && digits < 16u64 && i + 1u64 < n {
+        if src[i] == '.' {
+            // Only zeros after the point.
+            let k = i + 1u64
+            while k < n && src[k] == '0' { k += 1u64 }
+            if k < n && src[k] == ' ' { i = k }
+        }
+        if src[i] == ' ' { return (if src[at] == '-' { 0.0 - v.to_f64() } else { v.to_f64() }, i) }
+    }
+    if digits == 0u64 && !(i + 1u64 < n && src[i] == '.' && src[i + 1u64] >= '0' && src[i + 1u64] <= '9') { return (0.0, at) }
+    parse_number_token(src, at)
+}
+
+@inline(always)
+fn dot_op(src: [u8], at: u64, op: u8) -> bool {
+    at < src.len() && src[at] == op && (at + 1u64 >= src.len() || is_delim(src[at + 1u64]))
+}
+
+/// Reads the marks that start in [from, stop) and gives where the last one ends. It stops before anything else.
+fn dot_scan(src: [u8], from: u64, stop: u64, pen: DotPen, mut sheet: DotSheet) -> u64 {
+    let end = from
+    let m = pen.ctm
+    let xs: [f64; 5] = [0.0; 5]
+    let ys: [f64; 5] = [0.0; 5]
+    while end < stop {
+        let q = dot_ws(src, end)
+        let (x0, a) = dot_number(src, q)
+        if a == q { break }
+        q = dot_ws(src, a)
+        let (y0, b) = dot_number(src, q)
+        if b == q { break }
+        q = dot_ws(src, b)
+        if !dot_op(src, q, 'm') {
+            // x y w h re f
+            let (w, c) = dot_number(src, q)
+            if c == q || !pen.fills { break }
+            q = dot_ws(src, c)
+            let (h, d) = dot_number(src, q)
+            if d == q { break }
+            q = dot_ws(src, d)
+            if q >= src.len() || src[q] != 'r' || !dot_op(src, q + 1u64, 'e') { break }
+            q = dot_ws(src, q + 2u64)
+            if !dot_op(src, q, 'f') { break }
+            let (mx, my) = m.apply(x0 + w * 0.5, y0 + h * 0.5)
+            let area = std.f64.abs(w * h) * pen.det
+            if !dot_near(pen, mx, my, area) { break }
+            dot_mark(mut sheet, pen, mx, my, area)
+            end = q + 1u64
+            continue
+        }
+        // x y m, some "x y l", and S or [h] f
+        let (px, py) = m.apply(x0, y0)
+        xs[0] = px
+        ys[0] = py
+        let n = 1u64
+        q = dot_ws(src, q + 1u64)
+        while n < 5u64 {
+            let (x, c) = dot_number(src, q)
+            if c == q { break }
+            let q2 = dot_ws(src, c)
+            let (y, d) = dot_number(src, q2)
+            if d == q2 { break }
+            q2 = dot_ws(src, d)
+            if !dot_op(src, q2, 'l') { break }
+            let (tx, ty) = m.apply(x, y)
+            xs[n] = tx
+            ys[n] = ty
+            n += 1u64
+            q = dot_ws(src, q2 + 1u64)
+        }
+        if n == 2u64 && pen.strokes && dot_op(src, q, 'S') {
+            let dx = xs[1] - px
+            let dy = ys[1] - py
+            let d2 = dx * dx + dy * dy
+            if d2 > 0.25 { break }
+            dot_mark(mut sheet, pen, (px + xs[1]) * 0.5, (py + ys[1]) * 0.5, dot_stroke_area(pen.line_cap, pen.hw, std.f64.sqrt(d2)))
+            end = q + 1u64
+            continue
+        }
+        if n < 4u64 || !pen.fills { break }
+        if dot_op(src, q, 'h') { q = dot_ws(src, q + 1u64) }
+        if !dot_op(src, q, 'f') { break }
+        let (sx, sy, area) = (xs[n - 1u64], ys[n - 1u64], xs[n - 1u64] * ys[0] - xs[0] * ys[n - 1u64])
+        for i in 1..n {
+            sx += xs[i - 1u64]
+            sy += ys[i - 1u64]
+            area += xs[i - 1u64] * ys[i] - xs[i] * ys[i - 1u64]
+        }
+        area = std.f64.abs(area) * 0.5
+        let (mx, my) = (sx / n.to_f64(), sy / n.to_f64())
+        if !dot_near(pen, mx, my, area) { break }
+        dot_mark(mut sheet, pen, mx, my, area)
+        end = q + 1u64
+    }
+    end
+}
+
+fn dot_near(pen: DotPen, x: f64, y: f64, area: f64) -> bool {
+    area > 0.0 && x >= -1.0 && y >= -1.0 && x <= pen.w.to_f64() + 1.0 && y <= pen.h.to_f64() + 1.0
+}
+
+/// Position after the first S or f operator from `at` on, or the end of `src`.
+fn dot_cut(src: [u8], at: u64) -> u64 {
+    let i = at
+    while i < src.len() {
+        i = std.bytes.find_byte2(src, i, src.len(), 'S', 'f')
+        if i >= src.len() { break }
+        if i > 0u64 && is_delim(src[i - 1u64]) && dot_op(src, i, src[i]) { return i + 1u64 }
+        i += 1u64
+    }
+    src.len()
+}
+
+/// `dot_scan` to the end of the run. A piece counts only when the one before ended right where it starts.
+fn dot_scan_long(src: [u8], from: u64, pen: DotPen, mut sheet: DotSheet) -> u64 needs { std.tasks.Tasks } {
+    let end = from
+    let size = 65_536u64
+    let slots = std.num.min<u64>(std.tasks.Tasks.width() * 3u64, DOT_MAX_PIXELS / std.num.max<u64>(pen.w * pen.h, 1u64))
+    let pieces: Vec<DotPiece> = []
+    while end < src.len() {
+        // The run has to prove itself long before it is worth sharing out.
+        if slots < 2u64 || src.len() - end < 1_048_576u64 || size < 1_048_576u64 {
+            let stop = std.num.min<u64>(end + size, src.len())
+            end = dot_scan(src, end, stop, pen, mut sheet)
+            if end < stop { break }
+            size = std.num.min<u64>(size * 4u64, DOT_PIECE)
+            continue
+        }
+        while pieces.len() < slots {
+            pieces.push(DotPiece { from: 0u64, to: 0u64, end: 0u64, sheet: DotSheet { cov: Vec.filled(pen.w * pen.h, 0.0f32), active: [] } })
+        }
+        let used = 0u64
+        let at = end
+        while used < slots && at < src.len() {
+            pieces[used].from = at
+            at = dot_cut(src, std.num.min<u64>(at + size, src.len()))
+            pieces[used].to = at
+            used += 1u64
+        }
+        dot_scan_pieces(src, pen, mut pieces, used)
+        let whole = true
+        for i in 0..used {
+            if whole {
+                for pi in pieces[i].sheet.active {
+                    let k = pi.to_u64()
+                    if sheet.cov[k] == 0.0f32 { sheet.active.push(pi) }
+                    sheet.cov[k] += pieces[i].sheet.cov[k]
+                }
+                end = pieces[i].end
+                whole = pieces[i].end == pieces[i].to
+            }
+            for j in 0..pieces[i].sheet.active.len() { pieces[i].sheet.cov[pieces[i].sheet.active[j].to_u64()] = 0.0f32 }
+            pieces[i].sheet.active.clear()
+        }
+        if !whole { break }
+        size = DOT_PIECE
+    }
+    end
+}
+
+fn dot_scan_pieces(src: [u8], pen: DotPen, mut pieces: Vec<DotPiece>, n: u64) needs { std.tasks.Tasks } {
+    let live: [DotPiece] = pieces.slice_mut(0u64, n)
+    std.tasks.par_for_chunks_mut(mut live, 1u64, { (_: u64, mut one: [DotPiece]) -> () => {
+        one[0].end = dot_scan(src, one[0].from, one[0].to, pen, mut one[0].sheet)
+    } })
+}

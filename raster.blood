@@ -78,7 +78,15 @@ pub struct SubPath {
     pub sx: f64,
     pub sy: f64,
     pub segs: Vec<Seg>,
-    pub closed: bool
+    pub closed: bool,
+    /// A line back to the start point was given: with no other segment, the subpath is a dot.
+    pub dot: bool
+}
+
+/// Whether stroking the subpath paints a dot under round caps: a closed or repeated single point
+/// does; a lone `m` paints nothing.
+fn is_dot(sub: SubPath) -> bool {
+    sub.segs.len() == 0u64 && (sub.closed || sub.dot)
 }
 
 pub struct Path {
@@ -100,7 +108,7 @@ pub fn Path.clear(mut p: Path) {
 }
 
 pub fn Path.move_to(mut p: Path, x: f64, y: f64) {
-    p.subs.push(SubPath { sx: x, sy: y, segs: Vec.with_capacity(0), closed: false })
+    p.subs.push(SubPath { sx: x, sy: y, segs: Vec.with_capacity(0), closed: false, dot: false })
     p.cx = x
     p.cy = y
     p.has_cur = true
@@ -111,8 +119,11 @@ pub fn Path.line_to(mut p: Path, x: f64, y: f64) {
         p.move_to(x, y)
         return
     }
-    if x == p.cx && y == p.cy { return }
     let n = p.subs.len()
+    if x == p.cx && y == p.cy {
+        if n > 0u64 && p.subs[n - 1u64].segs.len() == 0u64 { p.subs[n - 1u64].dot = true }
+        return
+    }
     if n == 0u64 {
         p.move_to(x, y)
         return
@@ -338,7 +349,8 @@ pub fn add_polygon(mut edges: Vec<Edge>, pts: Vec<Pt>) {
 }
 
 fn add_disc(mut edges: Vec<Edge>, cx: f64, cy: f64, r: f64) {
-    let steps: u64 = 16u64
+    // 16 sides are enough up to 8 px; beyond that, keep the flat of each side under a sixth of a pixel.
+    let steps: u64 = if r <= 8.0 { 16u64 } else { std.num.min<u64>(std.f64.ceil(std.f64.PI / std.f64.sqrt(0.3 / r)).to_u64(), 512u64) }
     let pts: Vec<Pt> = Vec.with_capacity(steps)
     for i in 0..steps {
         let a = (i.to_f64() / steps.to_f64()) * std.f64.TAU
@@ -640,7 +652,13 @@ pub fn stroke_edges(path: Path, ctm: Matrix, line_width: f64, cap: u8, join: u8,
     let use_dash = dash.len() > 0u64
     let scale = ctm.scale_factor()
     for sub in path.subs {
-        if sub.segs.len() == 0u64 { continue }
+        if sub.segs.len() == 0u64 {
+            if cap == 1u8 && is_dot(sub) {
+                let (dx, dy) = ctm.apply(sub.sx, sub.sy)
+                add_disc(mut edges, dx, dy, hw)
+            }
+            continue
+        }
         let pts: Vec<Pt> = Vec.with_capacity(16)
         flatten_subpath(sub, ctm, mut pts)
         let n = pts.len()
@@ -1034,7 +1052,8 @@ pub fn raster_edges_lim(edges: [Edge], w: u64, h: u64, nonzero: bool, lx0: u64, 
 pub struct Tile {
     pub w: u64,
     pub h: u64,
-    pub rgb: Vec<u8>
+    pub rgb: Vec<u8>,
+    pub a: Vec<u8>
 }
 
 pub struct FormTex {
@@ -1117,7 +1136,9 @@ pub struct Canvas {
     pub dot_blend: u8,
     pub dot_area: f64,
     pub sh_key: str,
-    pub sh_rgb: Vec<u8>
+    pub sh_rgb: Vec<u8>,
+    /// Outlines of the current text object shown in a clipping mode (Tr 4 to 7), in device space.
+    pub text_clip: Vec<Edge>
 }
 
 pub fn Canvas.new(w: u64, h: u64) -> Canvas {
@@ -1127,7 +1148,7 @@ pub fn Canvas.new(w: u64, h: u64) -> Canvas {
     let a: Vec<u8> = Vec.filled(n, 255u8)
     let active: Vec<u32> = Vec.with_capacity(n)
     for i in 0..n { active.push(i.to_u32()) }
-    Canvas { w: w, h: h, rgb: move rgb, clip: move clip, a: move a, knockout: false, opaque: true, clip_x0: 0u64, clip_y0: 0u64, clip_x1: w, clip_y1: h, clip_active: move active, pat_cache: Map.new<str, Tile>(), form_cache: Map.new<str, FormTex>(), dot_cov: [], dot_active: [], dot_open: false, dot_r: 0.0, dot_g: 0.0, dot_b: 0.0, dot_alpha: 1.0, dot_blend: 0u8, dot_area: 0.0, sh_key: "", sh_rgb: [] }
+    Canvas { w: w, h: h, rgb: move rgb, clip: move clip, a: move a, knockout: false, opaque: true, clip_x0: 0u64, clip_y0: 0u64, clip_x1: w, clip_y1: h, clip_active: move active, pat_cache: Map.new<str, Tile>(), form_cache: Map.new<str, FormTex>(), dot_cov: [], dot_active: [], dot_open: false, dot_r: 0.0, dot_g: 0.0, dot_b: 0.0, dot_alpha: 1.0, dot_blend: 0u8, dot_area: 0.0, sh_key: "", sh_rgb: [], text_clip: [] }
 }
 
 pub fn Canvas.new_transparent(w: u64, h: u64) -> Canvas {
@@ -1137,7 +1158,7 @@ pub fn Canvas.new_transparent(w: u64, h: u64) -> Canvas {
     let a: Vec<u8> = Vec.filled(n, 0u8)
     let active: Vec<u32> = Vec.with_capacity(n)
     for i in 0..n { active.push(i.to_u32()) }
-    Canvas { w: w, h: h, rgb: move rgb, clip: move clip, a: move a, knockout: false, opaque: false, clip_x0: 0u64, clip_y0: 0u64, clip_x1: w, clip_y1: h, clip_active: move active, pat_cache: Map.new<str, Tile>(), form_cache: Map.new<str, FormTex>(), dot_cov: [], dot_active: [], dot_open: false, dot_r: 0.0, dot_g: 0.0, dot_b: 0.0, dot_alpha: 1.0, dot_blend: 0u8, dot_area: 0.0, sh_key: "", sh_rgb: [] }
+    Canvas { w: w, h: h, rgb: move rgb, clip: move clip, a: move a, knockout: false, opaque: false, clip_x0: 0u64, clip_y0: 0u64, clip_x1: w, clip_y1: h, clip_active: move active, pat_cache: Map.new<str, Tile>(), form_cache: Map.new<str, FormTex>(), dot_cov: [], dot_active: [], dot_open: false, dot_r: 0.0, dot_g: 0.0, dot_b: 0.0, dot_alpha: 1.0, dot_blend: 0u8, dot_area: 0.0, sh_key: "", sh_rgb: [], text_clip: [] }
 }
 
 fn blend_channel(mode: u8, s: f64, d: f64) -> f64 {
@@ -1689,6 +1710,7 @@ fn fast_tiny_stroke(mut c: Canvas, path: Path, ctm: Matrix, color: Color, alpha:
     if path.subs.len() != 1u64 { return false }
     let sub = path.subs[0]
     if sub.segs.len() > 1u64 { return false }
+    if sub.segs.len() == 0u64 && !is_dot(sub) { return true }
     let (sx, sy) = ctm.apply(sub.sx, sub.sy)
     let ex = sx
     let ey = sy
@@ -1818,7 +1840,7 @@ fn ovillo_add_needle(mut area: [f32], w: u64, h: u64, p0: Pt, p1: Pt, p2: Pt, tr
 
 fn ovillo_process_sub(sub: SubPath, ctm: Matrix, w: u64, h: u64, mut area: Vec<f32>, mut witness: Vec<WitnessPoly>) -> bool {
     let ns = sub.segs.len()
-    if ns < 3u64 { return true }
+    if ns == 0u64 { return true }
     // Fast validation of line/straight-cubic segments and collect device points.
     let pts: Vec<Pt> = Vec.with_capacity(ns + 1u64)
     let (sx, sy) = ctm.apply(sub.sx, sub.sy)
@@ -1840,9 +1862,12 @@ fn ovillo_process_sub(sub: SubPath, ctm: Matrix, w: u64, h: u64, mut area: Vec<f
         pts.push(Pt { x: ex, y: ey })
         px = ex; py = ey
     }
+    // A fill closes the subpath on its own.
+    if px != sx || py != sy { pts.push(Pt { x: sx, y: sy }) }
     let ne = pts.len() - 1u64
     let i: u64 = 0u64
     while i < ne {
+        if witness.len() > NEEDLE_MAX_WIDE { return false }
         // Detect closed triangle/quad starting at edge i.
         let is_tri = false
         let is_quad = false
@@ -1887,10 +1912,14 @@ fn ovillo_process_sub(sub: SubPath, ctm: Matrix, w: u64, h: u64, mut area: Vec<f
             i += 4u64
             continue
         }
-        i += 1u64
+        // Any other shape needs the general fill.
+        return false
     }
     true
 }
+
+/// Shapes that are not needles that one task (and, times ten, a whole path) may leave for the general fill.
+const NEEDLE_MAX_WIDE: u64 = 1000u64
 
 fn try_fill_needle_path(mut c: Canvas, path: Path, ctm: Matrix, color: Color, alpha: f64, blend: u8, nonzero: bool, mask: [u8]) -> bool needs { std.tasks.Tasks } {
     if path.subs.len() == 0u64 { return false }
@@ -1931,6 +1960,7 @@ fn try_fill_needle_path(mut c: Canvas, path: Path, ctm: Matrix, color: Color, al
         for i in 0..(w * h) { acc[i] += ar[i] }
         for wi in r.witness { witnesses.push(wi) }
     }
+    if witnesses.len() > NEEDLE_MAX_WIDE * 10u64 { return false }
     // Apply 1 - exp(-area) model.
     let row: u64 = 0u64
     while row < h {
@@ -1979,9 +2009,7 @@ pub fn fill_path(
     if try_fill_needle_path(mut c, path, ctm, color, alpha, blend, nonzero, mask) { return }
     if fast_fill_axis_rect(mut c, path, ctm, color, alpha, blend, mask) { return }
     if fast_fill_small_poly(mut c, path, ctm, color, alpha, blend, nonzero, mask) { return }
-    let edges = fill_edges(path, ctm)
-    let cov = raster_edges_lim(edges.view_of(), c.w, c.h, nonzero, c.clip_x0, c.clip_y0, c.clip_x1, c.clip_y1)
-    composite_solid(mut c, cov, color, alpha, blend, mask)
+    composite_solid(mut c, fill_coverage(c, path, ctm, nonzero), color, alpha, blend, mask)
 }
 
 pub fn fill_path_edges(mut c: Canvas, edges: [Edge], color: Color, alpha: f64, blend: u8, nonzero: bool, mask: [u8]) needs { std.tasks.Tasks } {
@@ -2033,22 +2061,96 @@ pub fn stroke_path(
         if fast_stroke_single_line(mut c, path, ctm, color, use_alpha, blend, line_width, cap, mask) { return }
         if fast_stroke_axis_rects(mut c, path, ctm, color, use_alpha, blend, line_width, mask) { return }
     }
-    let hw_est = std.f64.abs(line_width * sc) * 0.5
+    let cov = stroke_coverage(c, path, ctm, line_width, cap, join, miter, dash_use, dash_phase)
+    composite_solid(mut c, cov, color, use_alpha, blend, mask)
+}
+
+/// Coverage of a stroke inside the canvas clip box.
+fn stroke_coverage(c: Canvas, path: Path, ctm: Matrix, line_width: f64, cap: u8, join: u8, miter: f64, dash: [f64], dash_phase: f64) -> Coverage needs { std.tasks.Tasks } {
+    let hw_est = std.f64.abs(line_width * ctm.scale_factor()) * 0.5
     let pad = hw_est * (max_f64(miter, 1.0) + 2.0) + 2.0
     let vx0 = if c.clip_x0.to_f64() > pad { c.clip_x0.to_f64() - pad } else { 0.0 }
     let vy0 = if c.clip_y0.to_f64() > pad { c.clip_y0.to_f64() - pad } else { 0.0 }
     let vx1 = min_f64(c.w.to_f64(), c.clip_x1.to_f64() + pad)
     let vy1 = min_f64(c.h.to_f64(), c.clip_y1.to_f64() + pad)
-    let edges = stroke_edges(path, ctm, line_width, cap, join, miter, dash_use, dash_phase, vx0, vx1, vy0, vy1)
-    let cov = raster_edges_lim(edges.view_of(), c.w, c.h, true, c.clip_x0, c.clip_y0, c.clip_x1, c.clip_y1)
-    composite_solid(mut c, cov, color, use_alpha, blend, mask)
+    let edges = stroke_edges(path, ctm, line_width, cap, join, miter, dash, dash_phase, vx0, vx1, vy0, vy1)
+    raster_edges_lim(edges.view_of(), c.w, c.h, true, c.clip_x0, c.clip_y0, c.clip_x1, c.clip_y1)
+}
+
+/// The backdrop under a stroke, kept while its fill is painted.
+pub struct StrokeBackdrop {
+    pub cov: Coverage,
+    pub rgb: Vec<u8>,
+    pub a: Vec<u8>
+}
+
+/// Filling and stroking in one operator is a single object, a non-isolated knockout group
+/// (ISO 32000-2, 11.7.4.4): a stroke that is not opaque shows the backdrop, not the fill.
+/// Call this before the fill and `stroke_over_backdrop` after it.
+pub fn save_stroke_backdrop(c: Canvas, path: Path, ctm: Matrix, line_width: f64, cap: u8, join: u8, miter: f64, dash: [f64], dash_phase: f64) -> StrokeBackdrop needs { std.tasks.Tasks } {
+    if c.clip_active.len() == 0u64 { return StrokeBackdrop { cov: Coverage.empty(), rgb: [], a: [] } }
+    let eff = subpixel_dash_alpha(dash, ctm.scale_factor())
+    let dash_use: [f64] = if eff.0 { [] } else { dash }
+    let cov = stroke_coverage(c, path, ctm, line_width, cap, join, miter, dash_use, dash_phase)
+    let n = cov.bw * cov.bh
+    if eff.0 {
+        for i in 0..n { cov.cov[i] = cov.cov[i] * eff.1.to_f32() }
+    }
+    let rgb: Vec<u8> = Vec.with_capacity(n * 3u64)
+    let a: Vec<u8> = Vec.with_capacity(n)
+    for row in 0..cov.bh {
+        let p0 = (cov.y0.to_u64() + row) * c.w + cov.x0.to_u64()
+        rgb.push_bytes(c.rgb.view_of()[(p0 * 3u64)..((p0 + cov.bw) * 3u64)])
+        a.push_bytes(c.a.view_of()[p0..(p0 + cov.bw)])
+    }
+    StrokeBackdrop { cov: cov, rgb: rgb, a: a }
+}
+
+/// Knock the fill out under the stroke's shape, then composite the stroke on the saved backdrop.
+pub fn stroke_over_backdrop(mut c: Canvas, bd: StrokeBackdrop, color: Color, alpha: f64, blend: u8, mask: [u8]) {
+    for row in 0..bd.cov.bh {
+        for col in 0..bd.cov.bw {
+            let bi = row * bd.cov.bw + col
+            let shape = clamp01(bd.cov.cov[bi].to_f64())
+            if shape <= 0.0 { continue }
+            let pi = (bd.cov.y0.to_u64() + row) * c.w + bd.cov.x0.to_u64() + col
+            let s = shape * c.clip[pi].to_f64() / 255.0
+            if s <= 0.0 { continue }
+            let wa = (1.0 - s) * c.a[pi].to_f64()
+            let wb = s * bd.a[bi].to_f64()
+            let sum = wa + wb
+            if sum > 0.0 {
+                for k in 0..3u64 {
+                    let di = pi * 3u64 + k
+                    c.rgb[di] = to_u8_sat((wa * c.rgb[di].to_f64() + wb * bd.rgb[bi * 3u64 + k].to_f64()) / sum)
+                }
+            }
+            c.a[pi] = to_u8_sat(sum)
+        }
+    }
+    composite_solid(mut c, bd.cov, color, alpha, blend, mask)
+}
+
+/// Whether a filled path leaves no point of the clip box out.
+fn covers_clip(c: Canvas, path: Path, ctm: Matrix, nonzero: bool) -> bool {
+    if path.subs.len() != 1u64 || path.subs[0].segs.len() > 16u64 { return false }
+    // With more than four sides and the even-odd rule, a star could have a hole.
+    (nonzero || path.subs[0].segs.len() <= 4u64) && path_covers_bbox(path, ctm, c.clip_x0.to_f64(), c.clip_y0.to_f64(), c.clip_x1.to_f64(), c.clip_y1.to_f64())
+}
+
+/// Coverage of a filled path inside the canvas clip box.
+pub fn fill_coverage(c: Canvas, path: Path, ctm: Matrix, nonzero: bool) -> Coverage needs { std.tasks.Tasks } {
+    if c.clip_x1 > c.clip_x0 && c.clip_y1 > c.clip_y0 && covers_clip(c, path, ctm, nonzero) {
+        let (bw, bh) = (c.clip_x1 - c.clip_x0, c.clip_y1 - c.clip_y0)
+        return Coverage { x0: c.clip_x0.to_i64(), y0: c.clip_y0.to_i64(), bw: bw, bh: bh, cov: Vec.filled(bw * bh, 1.0f32) }
+    }
+    let edges = fill_edges(path, ctm)
+    raster_edges_lim(edges.view_of(), c.w, c.h, nonzero, c.clip_x0, c.clip_y0, c.clip_x1, c.clip_y1)
 }
 
 pub fn clip_path(mut c: Canvas, path: Path, ctm: Matrix, nonzero: bool) needs { std.tasks.Tasks } {
-    if c.clip_active.len() == 0u64 { return }
-    let edges = fill_edges(path, ctm)
-    let cov = raster_edges_lim(edges.view_of(), c.w, c.h, nonzero, c.clip_x0, c.clip_y0, c.clip_x1, c.clip_y1)
-    apply_clip(mut c, cov)
+    if c.clip_active.len() == 0u64 || covers_clip(c, path, ctm, nonzero) { return }
+    apply_clip(mut c, fill_coverage(c, path, ctm, nonzero))
 }
 
 @inline(always)
@@ -2877,7 +2979,8 @@ fn fast_fill_small_poly(
     let bw = (ix1 - ix0 + 1i64).to_u64()
     let bh = (iy1 - iy0 + 1i64).to_u64()
     if bw == 0u64 || bh == 0u64 { return true }
-    if bw > 256u64 || bh > 256u64 { return false }
+    // By its size on the page, whatever the clip: the same shape must not change hands from one band to the next.
+    if min_f64(maxx, c.w.to_f64()) - max_f64(minx, 0.0) > 255.0 || min_f64(maxy, c.h.to_f64()) - max_f64(miny, 0.0) > 255.0 { return false }
     let cx: [f64; 16] = [0.0; 16]
     let cd: [i32; 16] = [0i32; 16]
     let cov: [f64; 256] = [0.0; 256]

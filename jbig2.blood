@@ -1,5 +1,6 @@
 /// JBIG2 decoder (ITU-T T.88): arithmetic generic/refinement regions, page/stripes,
 /// symbol dictionaries, text regions and halftone regions.
+/// Largely based on the pdf.js decoder (Apache-2.0), see TERCEROS.md.
 namespace bloodpdf
 
 const JB_QE: [u32; 47] = [0x5601u32, 0x3401u32, 0x1801u32, 0x0ac1u32, 0x0521u32, 0x0221u32, 0x5601u32, 0x5401u32, 0x4801u32, 0x3801u32, 0x3001u32, 0x2401u32, 0x1c01u32, 0x1601u32, 0x5601u32, 0x5401u32, 0x5101u32, 0x4801u32, 0x3801u32, 0x3401u32, 0x3001u32, 0x2801u32, 0x2401u32, 0x2201u32, 0x1c01u32, 0x1801u32, 0x1601u32, 0x1401u32, 0x1201u32, 0x1101u32, 0x0ac1u32, 0x09c1u32, 0x08a1u32, 0x0521u32, 0x0441u32, 0x02a1u32, 0x0221u32, 0x0141u32, 0x0111u32, 0x0085u32, 0x0049u32, 0x0025u32, 0x0015u32, 0x0009u32, 0x0005u32, 0x0001u32, 0x5601u32]
@@ -26,13 +27,22 @@ const JB_C_IARDH: u64 = 15u64
 
 struct JCtx {
     arr: Vec<Vec<u8>>,
+    /// Pixels and symbols handled so far; see `jctx_spend`.
+    work: u64,
 }
 
 fn jctx_new() -> JCtx {
     let a: Vec<Vec<u8>> = Vec.with_capacity(16)
     let empty: Vec<u8> = []
     for _ in 0..16u64 { a.push(empty.clone()) }
-    JCtx { arr: a }
+    JCtx { arr: a, work: 0u64 }
+}
+
+/// Adds to the segment's work and says whether it is over the limit. A few damaged bytes can ask for
+/// billions of symbols; a full page of text at 600 dpi stays far below this.
+fn jctx_spend(mut c: JCtx, n: u64) -> bool {
+    c.work += n
+    c.work > JB_MAX_PX * 2u64
 }
 
 fn jctx_take(mut c: JCtx, id: u64) -> Vec<u8> {
@@ -57,7 +67,23 @@ struct JArith {
     clow: u32,
     ct: u32,
     a: u32,
+    /// Bytes asked for after the data ended.
+    over: u64,
 }
+
+/// How far symbols and text may read past the end of their data. Sound streams do it a little;
+/// a damaged count would go on for hours.
+const JB_MAX_OVER: u64 = 4096u64
+/// Limits for the symbols of one dictionary, far above those of a scanned page.
+const JB_MAX_SYMBOLS: u64 = 1_048_576u64
+const JB_MAX_SYMBOL_PX: u64 = 67_108_864u64
+/// Largest page or region (16 384 x 16 384), and the most all of an image's regions may add up to.
+const JB_MAX_PX: u64 = 268_435_456u64
+const JB_MAX_TOTAL_PX: u64 = 1_073_741_824u64
+
+/// Sizes come from the file: check them before memory is reserved.
+fn jb_too_big(w: u64, h: u64) -> bool { w > JB_MAX_PX || h > JB_MAX_PX || w * h > JB_MAX_PX }
+
 
 fn jb_u8(d: [u8], i: u64) -> u64 {
     if i < d.len() { d[i].to_u64() } else { 0u64 }
@@ -85,7 +111,7 @@ fn jarith_new(src: [u8]) -> JArith {
     let d: Vec<u8> = Vec.with_capacity(src.len())
     d.push_bytes(src)
     let end = d.len()
-    let a = JArith { d: d, bp: 0u64, end: end, chigh: jb_u8(src, 0u64).to_u32(), clow: 0u32, ct: 0u32, a: 0u32 }
+    let a = JArith { d: d, bp: 0u64, end: end, chigh: jb_u8(src, 0u64).to_u32(), clow: 0u32, ct: 0u32, a: 0u32, over: 0u64 }
     let a = a
     jarith_byte_in(mut a)
     a.chigh = ((a.chigh << 7u32) & 0xffffu32) | ((a.clow >> 9u32) & 0x7fu32)
@@ -100,6 +126,7 @@ fn jarith_byte_in(mut ar: JArith) {
     if b0 == 0xffu32 {
         let b1 = if ar.bp + 1u64 < ar.end { ar.d[ar.bp + 1u64].to_u32() } else { 0u32 }
         if b1 > 0x8fu32 {
+            ar.over += 1u64
             ar.clow += 0xff00u32
             ar.ct = 8u32
         } else {
@@ -110,6 +137,7 @@ fn jarith_byte_in(mut ar: JArith) {
         }
     } else {
         ar.bp += 1u64
+        if ar.bp >= ar.end { ar.over += 1u64 }
         let v = if ar.bp < ar.end { ar.d[ar.bp].to_u32() } else { 0xff00u32 }
         ar.clow += v << 8u32
         ar.ct = 8u32
@@ -296,7 +324,7 @@ fn jb_decode_bitmap(mmr: bool, width: u64, height: u64, template_index: u64, pre
     if width == 0u64 || height == 0u64 { return .Some(jbm_new(width, height)) }
     if mmr {
         let raw = ar.d.clone()
-        let res = ccitt_decode_bits_big(raw, 0u64, -1i64, width, height, true, false, false) catch { Error.Bad { .. } => return .None, Error.Pdf { .. } => return .None }
+        let res = ccitt_decode_bits_big(raw, 0u64, -1i64, width, height, true, false, false) catch { Error.Bad { .. } => return .None, Error.Pdf { .. } => return .None, Error.Limit { .. } => return .None }
         let bytes = res.0
         let row_bytes = (width + 7u64) / 8u64
         let bm = jbm_new(width, height)
@@ -476,7 +504,7 @@ fn jpage_set(mut p: JPage, w: u64, h: u64, def: u8, unknown_h: bool) {
 }
 
 fn jpage_ensure_h(mut p: JPage, need: u64) {
-    if !p.unknown_h || need <= p.h { return }
+    if !p.unknown_h || need <= p.h || jb_too_big(p.w, need) { return }
     let new_h = need
     let nd = Vec.filled(p.w * new_h, p.default_pixel)
     for y in 0..p.h {
@@ -543,7 +571,7 @@ fn jb_get_symbol_refs(p: JPage, refs: [u64]) -> Vec<u64> {
 }
 
 fn jb_mmr_bitmap(raw: [u8], start_bit: u64, width: u64, height: u64) -> Option<JBitmap> {
-    let res = ccitt_decode_bits_big(raw.to_vec(), start_bit, -1i64, width, height, true, false, false) catch { Error.Bad { .. } => return .None, Error.Pdf { .. } => return .None }
+    let res = ccitt_decode_bits_big(raw.to_vec(), start_bit, -1i64, width, height, true, false, false) catch { Error.Bad { .. } => return .None, Error.Pdf { .. } => return .None, Error.Limit { .. } => return .None }
     let bytes = res.0
     let row_bytes = (width + 7u64) / 8u64
     let bm = jbm_new(width, height)
@@ -597,7 +625,8 @@ fn jb_decode_symbol_dict(mut p: JPage, seg_num: u64, refs: Vec<u64>, d: [u8], st
     let n_export = jb_u32(d, mut_pp)
     let n_new = jb_u32(d, mut_pp + 4u64)
     mut_pp += 8u64
-    if mut_pp > end { return false }
+    if mut_pp > end || n_new > JB_MAX_SYMBOLS || n_export > JB_MAX_SYMBOLS * 16u64 { return false }
+    let sym_px: u64 = 0u64
     let slice = d[mut_pp..end]
     let cache = jctx_new()
     let ar = jarith_new(slice)
@@ -640,26 +669,37 @@ fn jb_decode_symbol_dict(mut p: JPage, seg_num: u64, refs: Vec<u64>, d: [u8], st
         let sym_bits = if code_len == 0u64 { 1u64 } else { code_len }
         let cur_h: i64 = 0i64
         let new_count: u64 = 0u64
+        let row_bit: u64 = 0xffff_ffff_ffff_ffffu64
         while new_count < n_new {
+            if jrd_done(rd) { return false }
+            // A damaged (empty) table reads no bits, and the loop would never advance.
+            if rd.bit == row_bit { return false }
+            row_bit = rd.bit
             let dh = jht_decode(dh_tbl, mut rd) ?? 0i64
             cur_h += dh
+            if cur_h > 65_535i64 { return false }
             let cur_w: i64 = 0i64
             let total_w: u64 = 0u64
             let first_w = widths.len()
             let loop_w = true
             while loop_w {
+                if jrd_done(rd) { return false }
                 let dw_opt = jht_decode(dw_tbl, mut rd)
                 if dw_opt is .None { break }
                 let dw = match dw_opt { .Some(v) => v, .None => break }
                 cur_w += dw
                 let w = if cur_w > 0i64 { cur_w.to_u64() } else { 0u64 }
                 let h = if cur_h > 0i64 { cur_h.to_u64() } else { 0u64 }
+                if w > 65_535u64 || h > 65_535u64 { return false }
+                sym_px += w * h
+                if sym_px > JB_MAX_SYMBOL_PX { return false }
                 if refinement {
                     let inst_v = jht_decode(agg_tbl, mut rd) ?? 0i64
                     if inst_v <= 0i64 { return false }
                     let inst = inst_v.to_u64()
                     let bm: JBitmap = if inst > 1u64 {
                         let total_syms = input_ids.len() + n_new
+                        if jctx_spend(mut cache, total_syms * 8u64) { return false }
                         let agg_ids = jb_pad_ids(local_ids.view_of(), total_syms)
                         let ag_tbl = JTextHuff {
                             symbol_id: jb_uniform_table(total_syms, sym_bits),
@@ -762,22 +802,28 @@ fn jb_decode_symbol_dict(mut p: JPage, seg_num: u64, refs: Vec<u64>, d: [u8], st
     let cur_h: i64 = 0i64
     let new_count: u64 = 0u64
     while new_count < n_new {
+        if ar.over > JB_MAX_OVER { return false }
         let dh_opt = jb_decode_integer(mut cache, JB_C_IADH, mut ar)
         let .Some(dh) = dh_opt else { return false }
         cur_h += dh
         let cur_w: i64 = 0i64
         let loop_w = true
         while loop_w {
+            if ar.over > JB_MAX_OVER { return false }
             let dw_opt = jb_decode_integer(mut cache, JB_C_IADW, mut ar)
             if dw_opt is .None { break }
             let dw = match dw_opt { .Some(v) => v, .None => break }
             cur_w += dw
             let w = if cur_w > 0i64 { cur_w.to_u64() } else { 0u64 }
             let h = if cur_h > 0i64 { cur_h.to_u64() } else { 0u64 }
+            if w > 65_535u64 || h > 65_535u64 { return false }
+            sym_px += w * h
+            if sym_px > JB_MAX_SYMBOL_PX { return false }
             let bm: JBitmap = if refinement {
                 let inst_opt = jb_decode_integer(mut cache, JB_C_IAAI, mut ar)
                 let .Some(inst) = inst_opt else { return false }
                 if inst > 1i64 {
+                    if jctx_spend(mut cache, input_ids.len() + n_new) { return false }
                     let agg_ids = jb_pad_ids(local_ids.view_of(), input_ids.len() + n_new)
                     jb_decode_text_region_bits(false, true, w, h, 0u8, inst.to_u64(), 1u64,
                         p.sym_pool.view_of(), agg_ids.view_of(), code_len, false, 0i64, 1u8, 0u8,
@@ -789,7 +835,7 @@ fn jb_decode_symbol_dict(mut p: JPage, seg_num: u64, refs: Vec<u64>, d: [u8], st
                     let rdx = rdx_opt ?? 0i64
                     let rdy = rdy_opt ?? 0i64
                     let refid = if sid < local_ids.len() { local_ids[sid] } else { 0u64 }
-                    let refbm = p.sym_pool[refid].clone()
+                    let refbm = if refid < p.sym_pool.len() { p.sym_pool[refid].clone() } else { jbm_new(1u64, 1u64) }
                     jb_decode_refinement(w, h, ref_template, refbm, rdx, rdy, false, mut_rat, mut cache, mut ar)
                 }
             } else {
@@ -854,6 +900,7 @@ fn jb_decode_text_region_bits(
         let current_s = first_s
         let inner = true
         while inner && i < n_instances {
+            if ar.over > JB_MAX_OVER { return bm }
             let current_t: i64 = if strip_size > 1u64 {
                 jb_decode_integer(mut cache, JB_C_IAIT, mut ar) ?? 0i64
             } else { 0i64 }
@@ -865,6 +912,7 @@ fn jb_decode_text_region_bits(
             let sym_bm = sym_base
             let sym_w = sym_bm.w.to_i64()
             let sym_h = sym_bm.h.to_i64()
+            if jctx_spend(mut cache, 64u64 + sym_bm.w * sym_bm.h) { return bm }
             if apply_ref {
                 let rdw = jb_decode_integer(mut cache, JB_C_IARDW, mut ar) ?? 0i64
                 let rdh = jb_decode_integer(mut cache, JB_C_IARDH, mut ar) ?? 0i64
@@ -872,6 +920,8 @@ fn jb_decode_text_region_bits(
                 let rdy = jb_decode_integer(mut cache, JB_C_IARDY, mut ar) ?? 0i64
                 sym_w += rdw
                 sym_h += rdh
+                if sym_w > 65_535i64 || sym_h > 65_535i64 { return bm }
+                if sym_w > 0i64 && sym_h > 0i64 && jctx_spend(mut cache, sym_w.to_u64() * sym_h.to_u64()) { return bm }
                 if sym_w > 0i64 && sym_h > 0i64 {
                     sym_bm = jb_decode_refinement(sym_w.to_u64(), sym_h.to_u64(), ref_template, sym_bm,
                         (rdw >> 1) + rdx, (rdh >> 1) + rdy, false, ref_at.clone(), mut cache, mut ar)
@@ -932,6 +982,7 @@ fn jb_decode_pattern_dict(d: [u8], start0: u64, end: u64, mmr: bool, template: u
         }
     }
     let col_w = (max_idx + 1u64) * pat_w
+    if max_idx >= JB_MAX_SYMBOLS || jb_too_big(col_w, pat_h) { return .None }
     let cache = jctx_new()
     let slice = d[start0..end]
     let ar = jarith_new(slice)
@@ -958,6 +1009,7 @@ fn jb_decode_halftone(mut p: JPage, info: JRegionInfo, refs: Vec<u64>, d: [u8], 
     let pat_h = pat.h
     let bits = jb_log2_ceil(patterns.len())
     let planes: Vec<JBitmap> = Vec.with_capacity(bits)
+    if jb_too_big(grid_w * (bits + 2u64), grid_h) || grid_w * grid_h * pat_w * pat_h > JB_MAX_TOTAL_PX { return .None }
     let empty_bm = jbm_new(grid_w, grid_h)
     for _ in 0..bits { planes.push(empty_bm.clone()) }
     let at: Vec<(i64, i64)> = Vec.with_capacity(4)
@@ -989,7 +1041,7 @@ fn jb_decode_halftone(mut p: JPage, info: JRegionInfo, refs: Vec<u64>, d: [u8], 
     while bit_idx >= 0i64 {
         let plane: JBitmap = if mmr {
             let raw = d[start0..end]
-            let decoded = ccitt_decode_bits_big(raw.to_vec(), mpos, -1i64, grid_w, grid_h, true, false, false) catch { Error.Bad { .. } => return .None, Error.Pdf { .. } => return .None }
+            let decoded = ccitt_decode_bits_big(raw.to_vec(), mpos, -1i64, grid_w, grid_h, true, false, false) catch { Error.Bad { .. } => return .None, Error.Pdf { .. } => return .None, Error.Limit { .. } => return .None }
             mpos = ((decoded.1 + 24u64 + 7u64) / 8u64) * 8u64
             let bytes = decoded.0
             let row_bytes = (grid_w + 7u64) / 8u64
@@ -1081,6 +1133,7 @@ fn jb_read_seg_header(d: [u8], pos0: u64) -> Option<JSegHead> {
         return .None
     }
     let rsize: u64 = if num <= 256u64 { 1u64 } else if num <= 65536u64 { 2u64 } else { 4u64 }
+    if count > d.len() { return .None }
     let refs: Vec<u64> = Vec.with_capacity(count)
     for _ in 0..count {
         let rv = if rsize == 1u64 { jb_u8(d, pos) } else if rsize == 2u64 { jb_u16(d, pos) } else { jb_u32(d, pos) }
@@ -1182,6 +1235,7 @@ fn jbig2_decode(globals: [u8], data: [u8]) -> Option<Vec<u8>> {
     let page = jpage_new()
     let pos: u64 = 0u64
     let guard: u64 = 0u64
+    let total_px: u64 = 0u64
     while pos + 11u64 <= d.len() && guard < 100000u64 {
         guard += 1u64
         let .Some(h) = jb_read_seg_header(d, pos) else { break }
@@ -1199,6 +1253,9 @@ fn jbig2_decode(globals: [u8], data: [u8]) -> Option<Vec<u8>> {
                 let override = (pflags & 64u64) != 0u64
                 let unknown_h = hv == 4294967295u64
                 let huse = if unknown_h { 0u64 } else { hv }
+                if jb_too_big(w, huse) { return .None }
+                total_px += w * huse
+                if total_px > JB_MAX_TOTAL_PX { return .None }
                 jpage_set(mut page, w, huse, def, unknown_h)
                 page.comb = comb
                 page.override_comb = override
@@ -1230,6 +1287,9 @@ fn jbig2_decode(globals: [u8], data: [u8]) -> Option<Vec<u8>> {
         if h.typ == 36u8 || h.typ == 38u8 || h.typ == 39u8 {
             if s + 18u64 > e { return .None }
             let info = jb_read_region_info(d, s)
+            if jb_too_big(info.w, info.h) { return .None }
+            total_px += info.w * info.h
+            if total_px > JB_MAX_TOTAL_PX { return .None }
             let gflags = jb_u8(d, s + 17u64)
             let mmr = (gflags & 1u64) != 0u64
             let template = (gflags >> 1u64) & 3u64
@@ -1258,6 +1318,9 @@ fn jbig2_decode(globals: [u8], data: [u8]) -> Option<Vec<u8>> {
         if h.typ == 40u8 || h.typ == 42u8 || h.typ == 43u8 {
             if s + 18u64 > e { return .None }
             let info = jb_read_region_info(d, s)
+            if jb_too_big(info.w, info.h) { return .None }
+            total_px += info.w * info.h
+            if total_px > JB_MAX_TOTAL_PX { return .None }
             let rflags = jb_u8(d, s + 17u64)
             let template = rflags & 1u64
             let prediction = (rflags & 2u64) != 0u64
@@ -1285,6 +1348,9 @@ fn jbig2_decode(globals: [u8], data: [u8]) -> Option<Vec<u8>> {
         if h.typ == 20u8 || h.typ == 22u8 || h.typ == 23u8 {
             if s + 37u64 > e { return .None }
             let info = jb_read_region_info(d, s)
+            if jb_too_big(info.w, info.h) { return .None }
+            total_px += info.w * info.h
+            if total_px > JB_MAX_TOTAL_PX { return .None }
             let p = s + 17u64
             let hflags = jb_u8(d, p)
             let mmr = (hflags & 1u64) != 0u64
@@ -1308,6 +1374,9 @@ fn jbig2_decode(globals: [u8], data: [u8]) -> Option<Vec<u8>> {
         if h.typ == 4u8 || h.typ == 6u8 || h.typ == 7u8 {
             if s + 23u64 > e { return .None }
             let info = jb_read_region_info(d, s)
+            if jb_too_big(info.w, info.h) { return .None }
+            total_px += info.w * info.h
+            if total_px > JB_MAX_TOTAL_PX { return .None }
             let tflags = jb_u16(d, s + 17u64)
             let huffman = (tflags & 1u64) != 0u64
             let refinement = (tflags & 2u64) != 0u64
@@ -1421,6 +1490,9 @@ fn jrd_bit(mut r: JReader) -> u64 {
     r.bit += 1u64
     b
 }
+
+/// The reader is well past the end of its data.
+fn jrd_done(r: JReader) -> bool { r.bit > (r.d.len() + JB_MAX_OVER) * 8u64 }
 
 fn jrd_bits(mut r: JReader, n: u64) -> u64 {
     let v: u64 = 0u64
@@ -1870,7 +1942,10 @@ fn jb_decode_text_region_huff(width: u64, height: u64, default_pixel: u8, n_inst
     mut_strip_t = -a0
     let mut_first_s: i64 = 0i64
     let mut_i: u64 = 0u64
+    let strip_bit: u64 = 0xffff_ffff_ffff_ffffu64
     while mut_i < n_instances {
+        if rd.bit == strip_bit { return bm }
+        strip_bit = rd.bit
         let dt = jht_decode(tables.delta_t, mut rd) ?? 0i64
         mut_strip_t += dt
         let df = jht_decode(tables.first_s, mut rd) ?? 0i64
@@ -1878,6 +1953,7 @@ fn jb_decode_text_region_huff(width: u64, height: u64, default_pixel: u8, n_inst
         let mut_cur_s: i64 = mut_first_s
         let inner = true
         while inner && mut_i < n_instances {
+            if jrd_done(rd) { return bm }
             let current_t: i64 = if strip_size > 1u64 { jrd_bits(mut rd, log_strip).to_i64() } else { 0i64 }
             let t = strip_size.to_i64() * mut_strip_t + current_t
             let sid = jht_decode(tables.symbol_id, mut rd) ?? 0i64
@@ -1889,6 +1965,7 @@ fn jb_decode_text_region_huff(width: u64, height: u64, default_pixel: u8, n_inst
             let sym_w = sym.w.to_i64()
             let sym_h = sym.h.to_i64()
             let apply_ref = refinement && (jrd_bit(mut rd) != 0u64)
+            if jctx_spend(mut cache, 64u64 + sym.w * sym.h) { return bm }
             if apply_ref {
                 let rdw = jht_decode(tables.rdw, mut rd) ?? 0i64
                 let rdh = jht_decode(tables.rdh, mut rd) ?? 0i64
@@ -1897,6 +1974,8 @@ fn jb_decode_text_region_huff(width: u64, height: u64, default_pixel: u8, n_inst
                 let bsize_v = jht_decode(tables.rsize, mut rd) ?? 0i64
                 sym_w += rdw
                 sym_h += rdh
+                if sym_w > 65_535i64 || sym_h > 65_535i64 { return bm }
+                if sym_w > 0i64 && sym_h > 0i64 && jctx_spend(mut cache, sym_w.to_u64() * sym_h.to_u64()) { return bm }
                 jrd_align(mut rd)
                 let start_byte = rd.bit / 8u64
                 if sym_w > 0i64 && sym_h > 0i64 {

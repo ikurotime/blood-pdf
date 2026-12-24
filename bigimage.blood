@@ -1,0 +1,315 @@
+/// Huge images kept in one Flate stream: inflated by zones, unfiltered by groups of rows and averaged down
+/// to the pixels of the page, all in parallel and without ever holding the whole image.
+namespace bloodpdf
+
+/// Which source rows and columns go to each pixel of the page.
+pub struct BoxGrid {
+    pub bw: u64,
+    pub bh: u64,
+    /// Columns [x0, x1) of each output column.
+    pub x0: Vec<u32>,
+    pub x1: Vec<u32>,
+    /// Output row of each source row, or `BOX_NONE`; and how many source rows each output row has.
+    pub row_of: Vec<u32>,
+    pub rows_in: Vec<u32>
+}
+
+pub const BOX_NONE: u32 = 0xffff_ffffu32
+
+/// Edges are output pixel limits in source pixels, in either direction. A pixel on the border may get
+/// no source pixel, and then its box is empty.
+pub fn BoxGrid.from_edges(xe: [f64], ye: [f64], w: u64, h: u64) -> Option<BoxGrid> {
+    if xe.len() < 2u64 || ye.len() < 2u64 { return .None }
+    let g = BoxGrid { bw: xe.len() - 1u64, bh: ye.len() - 1u64, x0: [], x1: [],
+        row_of: Vec.filled(h, BOX_NONE), rows_in: [] }
+    for i in 0..g.bw {
+        let (a, b) = box_range(xe[i], xe[i + 1u64], w)
+        g.x0.push(a.to_u32())
+        g.x1.push(std.num.max<u64>(a, b).to_u32())
+    }
+    for i in 0..g.bh {
+        let (a, b) = box_range(ye[i], ye[i + 1u64], h)
+        g.rows_in.push((std.num.max<u64>(a, b) - a).to_u32())
+        for r in a..b { g.row_of[r] = i.to_u32() }
+    }
+    .Some(g)
+}
+
+fn box_range(e0: f64, e1: f64, n: u64) -> (u64, u64) {
+    let lo = std.num.min<f64>(e0, e1)
+    let hi = std.num.max<f64>(e0, e1)
+    let top = n.to_f64()
+    let a = std.f64.floor(std.num.max<f64>(0.0, std.num.min<f64>(top, lo)) + 0.5)
+    let b = std.f64.floor(std.num.max<f64>(0.0, std.num.min<f64>(top, hi)) + 0.5)
+    (a.to_u64(), std.num.min<u64>(b.to_u64(), n))
+}
+
+/// Undoes one PNG row filter: `cur` = `src` plus the prediction. False when the tag is unknown.
+@overflow(wrap)
+pub fn unfilter_row(tag: u8, src: [u8], prev: [u8], mut cur: [u8], bpp: u64) -> bool {
+    let n = cur.len()
+    if src.len() != n || prev.len() != n || bpp == 0u64 || n < bpp { return false }
+    if tag == 0u8 {
+        for i in 0..n { cur[i] = src[i] }
+    } else if tag == 2u8 {
+        for i in 0..n { cur[i] = src[i] + prev[i] }
+    } else if tag == 1u8 {
+        if bpp == 3u64 {
+            let (a, b, c) = (0u8, 0u8, 0u8)
+            let i = 0u64
+            while i + 3u64 <= n {
+                a += src[i]; b += src[i + 1u64]; c += src[i + 2u64]
+                cur[i] = a; cur[i + 1u64] = b; cur[i + 2u64] = c
+                i += 3u64
+            }
+        } else {
+            for i in 0..bpp { cur[i] = src[i] }
+            for i in bpp..n { cur[i] = src[i] + cur[i - bpp] }
+        }
+    } else if tag == 3u8 {
+        if bpp == 3u64 {
+            let (a, b, c) = (0u32, 0u32, 0u32)
+            let i = 0u64
+            while i + 3u64 <= n {
+                a = (src[i].to_u32() + ((a + prev[i].to_u32()) >> 1u32)) & 255u32
+                b = (src[i + 1u64].to_u32() + ((b + prev[i + 1u64].to_u32()) >> 1u32)) & 255u32
+                c = (src[i + 2u64].to_u32() + ((c + prev[i + 2u64].to_u32()) >> 1u32)) & 255u32
+                cur[i] = a.to_u8(); cur[i + 1u64] = b.to_u8(); cur[i + 2u64] = c.to_u8()
+                i += 3u64
+            }
+        } else {
+            for i in 0..bpp { cur[i] = src[i] + (prev[i] >> 1u8) }
+            for i in bpp..n { cur[i] = src[i] + ((cur[i - bpp].to_u32() + prev[i].to_u32()) >> 1u32).to_u8() }
+        }
+    } else if tag == 4u8 {
+        if bpp == 3u64 {
+            let (a0, a1, a2) = (0i32, 0i32, 0i32)
+            let (c0, c1, c2) = (0i32, 0i32, 0i32)
+            let i = 0u64
+            while i + 3u64 <= n {
+                let b0 = prev[i].to_i32()
+                let b1 = prev[i + 1u64].to_i32()
+                let b2 = prev[i + 2u64].to_i32()
+                a0 = (src[i].to_i32() + paeth_pick(a0, b0, c0)) & 255i32
+                a1 = (src[i + 1u64].to_i32() + paeth_pick(a1, b1, c1)) & 255i32
+                a2 = (src[i + 2u64].to_i32() + paeth_pick(a2, b2, c2)) & 255i32
+                cur[i] = a0.to_u8(); cur[i + 1u64] = a1.to_u8(); cur[i + 2u64] = a2.to_u8()
+                c0 = b0; c1 = b1; c2 = b2
+                i += 3u64
+            }
+        } else {
+            for i in 0..bpp { cur[i] = src[i] + prev[i] }
+            for i in bpp..n {
+                cur[i] = src[i] + paeth_pick(cur[i - bpp].to_i32(), prev[i].to_i32(), prev[i - bpp].to_i32()).to_u8()
+            }
+        }
+    } else { return false }
+    true
+}
+
+/// The PNG predictor: whichever of left, up and up-left is closest to left + up - up-left.
+@inline(always)
+@overflow(wrap)
+fn paeth_pick(a: i32, b: i32, c: i32) -> i32 {
+    let da = b - c
+    let db = a - c
+    let dc = da + db
+    let pa = if da < 0i32 { 0i32 - da } else { da }
+    let pb = if db < 0i32 { 0i32 - db } else { db }
+    let pc = if dc < 0i32 { 0i32 - dc } else { dc }
+    let bc = if pb <= pc { b } else { c }
+    let m = if pb <= pc { pb } else { pc }
+    if pa <= m { a } else { bc }
+}
+
+/// Consecutive rows, the first of which does not need the one above (or has it in `prev`).
+struct RowJob {
+    r0: u64,
+    r1: u64,
+    prev: Vec<u8>,
+    cur: Vec<u8>,
+    /// A row split between two zones, joined.
+    joined: Vec<u8>,
+    /// Column sums of the source rows of one output row.
+    acc: Vec<u16>,
+    first_out: u64,
+    sums: Vec<u64>,
+    ok: bool
+}
+
+/// The rows of a batch: `carry` (what the batch before left over) and then the zones, at their offsets.
+struct RowSource {
+    carry: Vec<u8>,
+    carry_at: u64,
+    starts: Vec<u64>
+}
+
+fn row_byte(s: RowSource, zones: [PfZone], at: u64) -> u8 {
+    if at < s.starts[0] { return s.carry[at - s.carry_at] }
+    let z = row_zone(s, at)
+    zones[z].body[at - s.starts[z]]
+}
+
+fn row_zone(s: RowSource, at: u64) -> u64 {
+    let (lo, hi) = (0u64, s.starts.len())
+    while hi - lo > 1u64 {
+        let mid = (lo + hi) / 2u64
+        if s.starts[mid] <= at { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+fn row_gather(s: RowSource, zones: [PfZone], at: u64, mut out: Vec<u8>) {
+    let n = out.len()
+    let done = 0u64
+    if at < s.starts[0] {
+        done = std.num.min<u64>(n, s.starts[0] - at)
+        out.copy_from_slice(0u64, s.carry, at - s.carry_at, done)
+    }
+    while done < n {
+        let z = row_zone(s, at + done)
+        let from = at + done - s.starts[z]
+        let k = std.num.min<u64>(n - done, zones[z].len - from)
+        out.copy_from_slice(done, zones[z].body, from, k)
+        done += k
+    }
+}
+
+/// `tagged`: every row starts with its PNG filter. Otherwise all rows use `tag`.
+struct RowFormat { h: u64, row_bytes: u64, stride: u64, tagged: bool, tag: u8, ncomp: u64 }
+
+fn run_row_job(mut job: RowJob, s: RowSource, zones: [PfZone], f: RowFormat, g: BoxGrid) {
+    job.ok = false
+    let lo = BOX_NONE
+    let hi = 0u32
+    for r in job.r0..job.r1 {
+        let o = g.row_of[r]
+        if o == BOX_NONE { continue }
+        lo = std.num.min<u32>(lo, o)
+        hi = std.num.max<u32>(hi, o)
+    }
+    job.sums.clear()
+    job.first_out = 0u64
+    let line = g.bw * f.ncomp
+    if lo != BOX_NONE {
+        job.first_out = lo.to_u64()
+        for i in 0..((hi - lo).to_u64() + 1u64) * line { job.sums.push(0u64) }
+    }
+    let out = BOX_NONE
+    let held = 0u64
+    let skip = f.stride - f.row_bytes
+    for r in job.r0..job.r1 {
+        let at = r * f.stride
+        let tag = if f.tagged { row_byte(s, zones, at) } else { f.tag }
+        let whole = false
+        if at >= s.starts[0] {
+            let z = row_zone(s, at)
+            let from = at - s.starts[z]
+            if from + f.stride <= zones[z].len {
+                whole = true
+                if !unfilter_row(tag, zones[z].body[(from + skip)..(from + f.stride)], job.prev, mut job.cur, f.ncomp) { return }
+            }
+        }
+        if !whole {
+            row_gather(s, zones, at + skip, mut job.joined)
+            if !unfilter_row(tag, job.joined, job.prev, mut job.cur, f.ncomp) { return }
+        }
+        let o = g.row_of[r]
+        if o != out || held == 256u64 {
+            if held > 0u64 { box_columns(mut job.acc, g, f.ncomp, mut job.sums, (out.to_u64() - job.first_out) * line) }
+            out = o
+            held = 0u64
+        }
+        if o != BOX_NONE {
+            add_row(mut job.acc, job.cur)
+            held += 1u64
+        }
+        std.mem.swap(mut job.prev, mut job.cur)
+    }
+    if held > 0u64 { box_columns(mut job.acc, g, f.ncomp, mut job.sums, (out.to_u64() - job.first_out) * line) }
+    job.ok = true
+}
+
+@overflow(wrap)
+fn add_row(mut acc: [u16], row: [u8]) {
+    let n = std.num.min<u64>(acc.len(), row.len())
+    for i in 0..n { acc[i] = acc[i] + row[i].to_u16() }
+}
+
+/// Adds the columns of each box to its sum and empties `acc`.
+@overflow(wrap)
+fn box_columns(mut acc: [u16], g: BoxGrid, ncomp: u64, mut sums: [u64], base: u64) {
+    for cx in 0..g.bw {
+        let s: [u64; 4] = [0u64; 4]
+        for x in g.x0[cx].to_u64()..g.x1[cx].to_u64() {
+            for k in 0..ncomp { s[k] += acc[x * ncomp + k].to_u64() }
+        }
+        for k in 0..ncomp { sums[base + cx * ncomp + k] += s[k] }
+    }
+    for i in 0..acc.len() { acc[i] = 0u16 }
+}
+
+/// Sums of each component in each box of the grid. `z` is the raw Deflate stream of an image of 8-bit components,
+/// `w` x `h`; `pred` its PDF predictor. None when the stream is not what it should be or does not suit this way.
+pub fn box_big_image(z: [u8], w: u64, h: u64, ncomp: u64, pred: u64, g: BoxGrid) -> Option<Vec<u64>> needs { std.tasks.Tasks } {
+    let row_bytes = w * ncomp
+    let tagged = pred >= 10u64
+    let f = RowFormat { h: h, row_bytes: row_bytes, stride: row_bytes + if tagged { 1u64 } else { 0u64 },
+        tagged: tagged, tag: if pred == 2u64 { 1u8 } else { 0u8 }, ncomp: ncomp }
+    let expected = h * f.stride
+    let width = std.num.max<u64>(std.tasks.Tasks.width(), 1u64)
+    // Zones of about 4 MiB of output.
+    let zone_bytes = std.num.max<u64>(65_536u64, std.num.min<u64>(4_194_304u64,
+        (4_194_304.0 * z.len().to_f64() / expected.to_f64()).to_u64()))
+    let flow = PfStream.new(width * 3u64, zone_bytes)
+    let src = RowSource { carry: [], carry_at: 0u64, starts: [] }
+    let jobs: Vec<RowJob> = []
+    let sums: Vec<u64> = Vec.filled(g.bw * g.bh * ncomp, 0u64)
+    let above: Vec<u8> = Vec.zeroed_u8(row_bytes)
+    let out_at = 0u64
+    let row = 0u64
+    while !flow.finished {
+        if !pf_next(z, mut flow) { return .None }
+        src.starts.clear()
+        for i in 0..flow.used {
+            src.starts.push(out_at)
+            out_at += flow.zones[i].len
+        }
+        if out_at > expected { return .None }
+        // Groups of rows, cut where a row does not look at the one above.
+        let last_row = out_at / f.stride
+        let want = (last_row - row) / (width * 3u64) + 1u64
+        let used = 0u64
+        let r = row
+        while r < last_row {
+            let e = std.num.min<u64>(r + want, last_row)
+            while e < last_row && f.tagged && row_byte(src, flow.zones, e * f.stride) > 1u8 { e += 1u64 }
+            if used == jobs.len() {
+                jobs.push(RowJob { r0: 0u64, r1: 0u64, prev: Vec.zeroed_u8(row_bytes), cur: Vec.zeroed_u8(row_bytes),
+                    joined: Vec.zeroed_u8(row_bytes), acc: Vec.filled(row_bytes, 0u16), first_out: 0u64, sums: [], ok: false })
+            }
+            jobs[used].r0 = r
+            jobs[used].r1 = e
+            if used == 0u64 { std.mem.swap(mut jobs[0].prev, mut above) }
+            used += 1u64
+            r = e
+        }
+        if used > 0u64 {
+            let todo: [RowJob] = jobs.slice_mut(0u64, used)
+            std.tasks.par_for_chunks_mut(mut todo, 1u64, { (_: u64, mut one: [RowJob]) -> () => { run_row_job(mut one[0], src, flow.zones, f, g) } })
+            for j in 0..used {
+                if !jobs[j].ok { return .None }
+                let base = jobs[j].first_out * g.bw * ncomp
+                for i in 0..jobs[j].sums.len() { sums[base + i] += jobs[j].sums[i] }
+            }
+            std.mem.swap(mut jobs[used - 1u64].prev, mut above)
+        }
+        row = last_row
+        let left: Vec<u8> = Vec.zeroed_u8(out_at - row * f.stride)
+        row_gather(src, flow.zones, row * f.stride, mut left)
+        src.carry = left
+        src.carry_at = row * f.stride
+    }
+    if out_at != expected { return .None }
+    .Some(sums)
+}

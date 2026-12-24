@@ -478,7 +478,7 @@ priv struct PageCursor {
 
 /// Resolve only the `target`-th page (0-based) without materializing the whole page list.
 /// Uses declared `/Count` values to skip subtrees, so huge page trees stay fast and small.
-pub fn page_at(data: [u8], mut doc: Doc, target: u64) -> PageInfo fails { Error } {
+pub fn page_at(data: [u8], mut doc: Doc, target: u64) -> PageInfo needs { std.tasks.Tasks } fails { Error } {
     let fast = try_page_at_compact(data, mut doc, target) catch { _ => .None }
     match fast {
         .Some(p) => p,
@@ -920,11 +920,29 @@ priv fn parse_cnode_fast(src: [u8], start: u64, lim: u64, need_leaf_fields: bool
                 let a = f_skip_ws(src, rp, lim)
                 if a >= lim { return .None }
                 if src[a] == 93u8 { rp = a + 1u64; done = true; continue }
-                let (num, p1) = f_parse_uint(src, a, lim)
-                if p1 == a || num > 0xFFFF_FFFFu64 { return .None }
-                let (gen, p2) = f_parse_uint(src, p1, lim)
-                if p2 == p1 || gen > 65535u64 { return .None }
-                let r = f_skip_ws(src, p2, lim)
+                let num: u64 = 0u64
+                let p1 = a
+                let qn = a
+                while qn < lim {
+                    let b = src[qn]
+                    if b >= 48u8 && b <= 57u8 {
+                        if num <= 0x0FFF_FFFF_FFFF_FFFFu64 { num = num * 10u64 + (b - 48u8).to_u64() }
+                        qn += 1u64
+                    } else { break }
+                }
+                if qn == p1 || num > 0xFFFF_FFFFu64 { return .None }
+                let a2 = f_skip_ws(src, qn, lim)
+                let gen: u64 = 0u64
+                let qg = a2
+                while qg < lim {
+                    let b = src[qg]
+                    if b >= 48u8 && b <= 57u8 {
+                        if gen <= 0x0FFF_FFFF_FFFF_FFFFu64 { gen = gen * 10u64 + (b - 48u8).to_u64() }
+                        qg += 1u64
+                    } else { break }
+                }
+                if qg == a2 || gen > 65535u64 { return .None }
+                let r = f_skip_ws(src, qg, lim)
                 if r >= lim || src[r] != 82u8 || (r + 1u64 < lim && !f_is_delim(src[r + 1u64])) { return .None }
                 ckids_push(mut kids, num.to_u32(), gen.to_u16())
                 rp = r + 1u64
@@ -959,7 +977,19 @@ priv fn parse_cnode_fast(src: [u8], start: u64, lim: u64, need_leaf_fields: bool
     .None
 }
 
-priv fn try_page_at_compact(data: [u8], mut doc: Doc, target: u64) -> Option<PageInfo> fails { Error } {
+/// A page found by the compact walk, with what it inherits.
+priv fn compact_page(data: [u8], mut doc: Doc, page: CNode, num: u32, gen: u16, inh: CInh) -> PageInfo fails { Error } {
+    let (has_mb, mb_id) = cm_attr_final(data, mut doc, page.own_mb, inh.mediabox)?
+    let (has_cb, cb_id) = cm_attr_final(data, mut doc, page.own_cb, inh.cropbox)?
+    let (has_res, res_id) = cm_attr_final(data, mut doc, page.own_res, inh.resources)?
+    PageInfo {
+        obj_num: num, gen: gen,
+        has_mediabox: has_mb, has_cropbox: has_cb, has_resources: has_res, has_rotate: page.own_rot is .Some(_),
+        inh_mediabox: mb_id, inh_cropbox: cb_id, inh_resources: res_id, inh_rotate: if page.own_rot is .Some(_) { page.own_rot } else { inh.rotate }
+    }
+}
+
+priv fn try_page_at_compact(data: [u8], mut doc: Doc, target: u64) -> Option<PageInfo> needs { std.tasks.Tasks } fails { Error } {
     let .Some((root_num, root_gen)) = doc.root_ref else { return .None }
     if !xref_gen_matches(doc, root_num, root_gen) { return .None }
     let root_id = get_obj(data, mut doc, root_num)?
@@ -983,11 +1013,34 @@ priv fn try_page_at_compact(data: [u8], mut doc: Doc, target: u64) -> Option<Pag
     let root_inh = cm_merge_inh(root_node, empty_inh)
     let root_kids = root_node.kids
     let stack: Vec<CFrame> = Vec.with_capacity(32)
-    if ckids_len(root_kids) > 0u64 {
-        stack.push(CFrame { inh: root_inh, kids: root_kids, next: 0u64 })
-    }
     let remaining = target
+    let start_next: u64 = 0u64
+    let rk_n = ckids_len(root_kids)
+    if rk_n >= 4096u64 && target < rk_n {
+        if root_node.declared is .Some(cdv) {
+            if cdv >= 0i64 && cdv.to_u64() == rk_n {
+                // Every root child contributes exactly one page: jump straight to the target child.
+                remaining = 0u64
+                start_next = target
+            }
+        }
+    }
+    if rk_n > 0u64 {
+        stack.push(CFrame { inh: root_inh, kids: root_kids, next: start_next })
+    }
+    let index_at = doc.objstms.len() + INDEX_AFTER
+    let steps = 0u64
     while stack.len() > 0u64 {
+        steps += 1u64
+        // Worth it when, at the pace so far, there is a long way to go.
+        if doc.objstms.len() >= index_at && remaining / INDEX_WORTH > (target - remaining) / steps {
+            index_at = std.u64.MAX
+            if page_by_index(data, mut doc, pages_num, target)? is .Some((num, inh)) {
+                let entry = doc.xref[num.to_u64()]
+                let (s, e) = locate_objstm_slot(data, mut doc, clamp_u32_pages(entry.field2), entry.field3.to_u64(), num, 1u64)?
+                if parse_cnode_fast(doc.objstm_pool.view_of(), s, e, true)? is .Some(page) { return .Some(compact_page(data, mut doc, page, num, 0u16, inh)?) }
+            }
+        }
         let fi = stack.len() - 1u64
         let cur_kids = stack[fi].kids
         let nkids = ckids_len(cur_kids)
@@ -1042,16 +1095,7 @@ priv fn try_page_at_compact(data: [u8], mut doc: Doc, target: u64) -> Option<Pag
         }
         visited[kid_idx] = 1
         if remaining == 0u64 {
-            let (has_mb, mb_id) = cm_attr_final(data, mut doc, child.own_mb, cur_inh.mediabox)?
-            let (has_cb, cb_id) = cm_attr_final(data, mut doc, child.own_cb, cur_inh.cropbox)?
-            let (has_res, res_id) = cm_attr_final(data, mut doc, child.own_res, cur_inh.resources)?
-            let has_rot = child.own_rot is .Some(_)
-            let eff_rot = if child.own_rot is .Some(_) { child.own_rot } else { cur_inh.rotate }
-            return .Some(PageInfo {
-                obj_num: knum, gen: kgen,
-                has_mediabox: has_mb, has_cropbox: has_cb, has_resources: has_res, has_rotate: has_rot,
-                inh_mediabox: mb_id, inh_cropbox: cb_id, inh_resources: res_id, inh_rotate: eff_rot
-            })
+            return .Some(compact_page(data, mut doc, child, knum, kgen, cur_inh)?)
         }
         remaining -= 1u64
     }
