@@ -479,6 +479,586 @@ priv struct PageCursor {
 /// Resolve only the `target`-th page (0-based) without materializing the whole page list.
 /// Uses declared `/Count` values to skip subtrees, so huge page trees stay fast and small.
 pub fn page_at(data: [u8], mut doc: Doc, target: u64) -> PageInfo fails { Error } {
+    let fast = try_page_at_compact(data, mut doc, target) catch { _ => .None }
+    match fast {
+        .Some(p) => p,
+        .None => page_at_slow(data, mut doc, target)?
+    }
+}
+
+@derive(Copy)
+priv struct CVal {
+    priv src: u8,
+    priv start: u64,
+    priv end: u64,
+    priv oid: u32,
+}
+
+priv struct CKids {
+    priv n: u64,
+    priv kn: [u32; 4],
+    priv kg: [u16; 4],
+    priv more: Vec<(u32, u16)>,
+}
+
+priv fn ckids_new() -> CKids {
+    CKids { n: 0u64, kn: [0u32; 4], kg: [0u16; 4], more: [] }
+}
+
+priv fn ckids_push(mut k: CKids, num: u32, gen: u16) {
+    if k.n < 4u64 {
+        k.kn[k.n] = num
+        k.kg[k.n] = gen
+    } else {
+        k.more.push((num, gen))
+    }
+    k.n += 1u64
+}
+
+priv fn ckids_len(k: CKids) -> u64 {
+    if k.n <= 4u64 { k.n } else { 4u64 + k.more.len() }
+}
+
+priv fn ckids_get(k: CKids, i: u64) -> (u32, u16) {
+    if i < 4u64 { return (k.kn[i], k.kg[i]) }
+    let (a, b) = k.more[i - 4u64]
+    (a, b)
+}
+
+@derive(Copy)
+priv struct CInh {
+    priv mediabox: Option<CVal>,
+    priv cropbox: Option<CVal>,
+    priv resources: Option<CVal>,
+    priv rotate: Option<i64>,
+}
+
+priv struct CNode {
+    priv is_page: bool,
+    priv is_pages: bool,
+    priv kids: CKids,
+    priv declared: Option<i64>,
+    priv own_mb: Option<CVal>,
+    priv own_cb: Option<CVal>,
+    priv own_res: Option<CVal>,
+    priv own_rot: Option<i64>,
+}
+
+priv struct CFrame {
+    priv inh: CInh,
+    priv kids: CKids,
+    priv next: u64,
+}
+
+priv fn cskip_value(src: [u8], mut lex: Lexer, tok: Token, depth: u64) -> (u64, u64) fails { Error } {
+    if depth > MAX_DEPTH { fail .DepthLimitExceeded }
+    let start = tok.tok_start
+    match tok.kind {
+        .LBracket => {
+            while true {
+                let nt = next_token(src, mut lex)?
+                if nt.kind is .RBracket { return (start, nt.tok_end) }
+                let _ = cskip_value(src, mut lex, nt, depth + 1u64)?
+            }
+            (start, tok.tok_end)
+        },
+        .LDict => {
+            while true {
+                let kt = next_token(src, mut lex)?
+                if kt.kind is .RDict { return (start, kt.tok_end) }
+                let vt = next_token(src, mut lex)?
+                let _ = cskip_value(src, mut lex, vt, depth + 1u64)?
+            }
+            (start, tok.tok_end)
+        },
+        .Int(_) => {
+            let save = lex
+            let eof = Token { kind: .Eof, start: 0u64, end: 0u64, tok_start: 0u64, tok_end: 0u64 }
+            let nt = next_token(src, mut lex) catch { _ => eof }
+            let out_end = tok.tok_end
+            let was_ref = false
+            if nt.kind is .Int(_) {
+                let rt = next_token(src, mut lex) catch { _ => eof }
+                if rt.kind is .Kw && tok_eq(src, rt, "R") {
+                    out_end = rt.tok_end
+                    was_ref = true
+                }
+            }
+            if !was_ref { lex.pos = save.pos; lex.end = save.end }
+            (start, out_end)
+        },
+        .RDict => fail .Syntax { at: tok.tok_start, msg: "unexpected '>>'" },
+        .RBracket => fail .Syntax { at: tok.tok_start, msg: "unexpected ']'" },
+        _ => (start, tok.tok_end)
+    }
+}
+
+priv fn span_bytes_eq(src: [u8], start: u64, len: u64, lit: [u8]) -> bool {
+    if lit.len() != len { return false }
+    if start > src.len() || len > src.len() - start { return false }
+    std.bytes.eq(src[start..(start + len)], lit)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn clamp_u32_pages(v: u64) -> u32 {
+    if v > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { v.to_u32() }
+}
+
+priv fn cval_to_objid(data: [u8], mut doc: Doc, cv: CVal) -> Option<ObjId> fails { Error } {
+    if cv.src == 2u8 {
+        return .Some(ObjId { idx: cv.oid })
+    }
+    if cv.src == 1u8 {
+        if cv.end < cv.start || cv.end > doc.objstm_pool.len() { return .None }
+        let lex = Lexer.new(cv.start, cv.end)
+        return .Some(parse_value(data, doc.objstm_pool.view_of(), .ObjStm, mut lex, mut doc.arena, 0)?)
+    }
+    if cv.end < cv.start || cv.end > data.len() { return .None }
+    let lex = Lexer.new(cv.start, cv.end)
+    .Some(parse_value(data, doc.objstm_pool.view_of(), .Main, mut lex, mut doc.arena, 0)?)
+}
+
+priv fn arena_node_to_cnode(data: [u8], mut doc: Doc, node_id: ObjId) -> Option<CNode> fails { Error } {
+    let .Dict { .. } = arena_get(doc.arena, node_id) else { return .None }
+    let .Some(tid) = dict_get(data, doc.arena, doc.objstm_pool.view_of(), node_id, "Type") else { return .None }
+    if !obj_is_name(data, doc.arena, doc.objstm_pool.view_of(), tid, "Pages") { return .None }
+    let .Some(kids_id) = dict_get(data, doc.arena, doc.objstm_pool.view_of(), node_id, "Kids") else { return .None }
+    let kids_res = resolve_obj(data, mut doc, kids_id)?
+    let .Array { start, len } = arena_get(doc.arena, kids_res) else { return .None }
+    let s0 = start.to_u64(); let nk = len.to_u64()
+    let total_items = doc.arena.items.len()
+    if s0 > total_items || nk > total_items - s0 { return .None }
+    let kids: CKids = ckids_new()
+    let items = doc.arena.items.view_of()
+    for i in 0..nk {
+        let .Ref { num, gen } = arena_get(doc.arena, items[s0 + i]) else { return .None }
+        ckids_push(mut kids, num, gen)
+    }
+    let declared: Option<i64> = match dict_get(data, doc.arena, doc.objstm_pool.view_of(), node_id, "Count") {
+        .Some(cid) => {
+            let cres = resolve_obj(data, mut doc, cid)?
+            match arena_get(doc.arena, cres) { .Int(v) => .Some(v), _ => .None }
+        },
+        .None => .None
+    }
+    let own_mb: Option<CVal> = match dict_get(data, doc.arena, doc.objstm_pool.view_of(), node_id, "MediaBox") {
+        .Some(id) => {
+            let r = resolve_obj(data, mut doc, id)?
+            if arena_get(doc.arena, r) is .Null { .None } else { .Some(CVal { src: 2u8, start: 0u64, end: 0u64, oid: obj_key(id).to_u32() }) }
+        },
+        .None => .None
+    }
+    let own_cb: Option<CVal> = match dict_get(data, doc.arena, doc.objstm_pool.view_of(), node_id, "CropBox") {
+        .Some(id) => {
+            let r = resolve_obj(data, mut doc, id)?
+            if arena_get(doc.arena, r) is .Null { .None } else { .Some(CVal { src: 2u8, start: 0u64, end: 0u64, oid: obj_key(id).to_u32() }) }
+        },
+        .None => .None
+    }
+    let own_res: Option<CVal> = match dict_get(data, doc.arena, doc.objstm_pool.view_of(), node_id, "Resources") {
+        .Some(id) => {
+            let r = resolve_obj(data, mut doc, id)?
+            if arena_get(doc.arena, r) is .Null { .None } else { .Some(CVal { src: 2u8, start: 0u64, end: 0u64, oid: obj_key(id).to_u32() }) }
+        },
+        .None => .None
+    }
+    let own_rot: Option<i64> = match dict_get(data, doc.arena, doc.objstm_pool.view_of(), node_id, "Rotate") {
+        .Some(rid) => {
+            let rres = resolve_obj(data, mut doc, rid)?
+            match arena_get(doc.arena, rres) { .Int(v) => .Some(v), .Null => .None, _ => return .None }
+        },
+        .None => .None
+    }
+    .Some(CNode { is_page: false, is_pages: true, kids: move kids, declared: declared,
+        own_mb: own_mb, own_cb: own_cb, own_res: own_res, own_rot: own_rot })
+}
+
+priv fn cm_merge_inh(n: CNode, inh: CInh) -> CInh {
+    CInh {
+        mediabox: if n.own_mb is .Some(_) { n.own_mb } else { inh.mediabox },
+        cropbox: if n.own_cb is .Some(_) { n.own_cb } else { inh.cropbox },
+        resources: if n.own_res is .Some(_) { n.own_res } else { inh.resources },
+        rotate: if n.own_rot is .Some(_) { n.own_rot } else { inh.rotate }
+    }
+}
+
+priv fn cm_attr_final(data: [u8], mut doc: Doc, own: Option<CVal>, inh: Option<CVal>) -> (bool, Option<ObjId>) fails { Error } {
+    match own {
+        .Some(cv) => {
+            let idopt = cval_to_objid(data, mut doc, cv)?
+            match idopt {
+                .Some(id) => {
+                    let r = resolve_obj(data, mut doc, id)?
+                    if !(arena_get(doc.arena, r) is .Null) { return (true, .Some(id)) }
+                },
+                .None => {}
+            }
+        },
+        .None => {}
+    }
+    match inh {
+        .Some(cv) => {
+            let idopt = cval_to_objid(data, mut doc, cv)?
+            match idopt {
+                .Some(id) => {
+                    let r = resolve_obj(data, mut doc, id)?
+                    if !(arena_get(doc.arena, r) is .Null) { return (false, .Some(id)) }
+                },
+                .None => {}
+            }
+        },
+        .None => {}
+    }
+    (false, .None)
+}
+
+@inline(always)
+priv fn f_is_ws(b: u8) -> bool {
+    b == 32u8 || b == 10u8 || b == 13u8 || b == 9u8 || b == 12u8 || b == 0u8
+}
+
+@inline(always)
+priv fn f_is_delim(b: u8) -> bool {
+    b == 32u8 || b == 10u8 || b == 13u8 || b == 9u8 || b == 12u8 || b == 0u8 || b == 40u8 || b == 41u8 || b == 60u8 || b == 62u8 || b == 91u8 || b == 93u8 || b == 123u8 || b == 125u8 || b == 47u8 || b == 37u8
+}
+
+priv fn f_skip_ws(src: [u8], p0: u64, lim: u64) -> u64 {
+    let p = p0
+    while p < lim {
+        let b = src[p]
+        if f_is_ws(b) { p += 1u64 }
+        else if b == 37u8 {
+            p += 1u64
+            while p < lim && src[p] != 10u8 && src[p] != 13u8 { p += 1u64 }
+        } else { break }
+    }
+    p
+}
+
+priv fn f_skip_token(src: [u8], p0: u64, lim: u64) -> u64 {
+    let p = p0
+    if p >= lim { return p }
+    let b = src[p]
+    if b == 40u8 {
+        p += 1u64
+        let depth: u64 = 1u64
+        while p < lim && depth > 0u64 {
+            let c = src[p]
+            if c == 92u8 { p += 2u64; continue }
+            if c == 40u8 { depth += 1u64 }
+            else if c == 41u8 { depth -= 1u64 }
+            p += 1u64
+        }
+        return p
+    }
+    if b == 60u8 {
+        if p + 1u64 < lim && src[p + 1u64] == 60u8 { return p + 2u64 }
+        p += 1u64
+        while p < lim && src[p] != 62u8 { p += 1u64 }
+        return if p < lim { p + 1u64 } else { p }
+    }
+    if b == 47u8 {
+        p += 1u64
+        while p < lim && !f_is_delim(src[p]) { p += 1u64 }
+        return p
+    }
+    if b == 91u8 || b == 93u8 || b == 123u8 || b == 125u8 { return p + 1u64 }
+    while p < lim && !f_is_delim(src[p]) { p += 1u64 }
+    p
+}
+
+priv fn f_skip_value(src: [u8], p0: u64, lim: u64, depth: u64) -> Option<u64> {
+    if depth > MAX_DEPTH { return .None }
+    let p = f_skip_ws(src, p0, lim)
+    if p >= lim { return .None }
+    let b = src[p]
+    if b == 91u8 {
+        let q = p + 1u64
+        while true {
+            let q2 = f_skip_ws(src, q, lim)
+            if q2 >= lim { return .None }
+            if src[q2] == 93u8 { return .Some(q2 + 1u64) }
+            let nq = f_skip_value(src, q2, lim, depth + 1u64)?
+            q = nq
+        }
+    }
+    if b == 60u8 && p + 1u64 < lim && src[p + 1u64] == 60u8 {
+        let q = p + 2u64
+        while true {
+            let q2 = f_skip_ws(src, q, lim)
+            if q2 + 1u64 >= lim { return .None }
+            if src[q2] == 62u8 && src[q2 + 1u64] == 62u8 { return .Some(q2 + 2u64) }
+            let kend = f_skip_token(src, q2, lim)
+            if kend <= q2 { return .None }
+            let vend = f_skip_value(src, kend, lim, depth + 1u64)?
+            q = vend
+        }
+    }
+    let p1 = f_skip_token(src, p, lim)
+    if p1 <= p { return .None }
+    // consume indirect reference tail "n g R"
+    if (b >= 48u8 && b <= 57u8) || b == 43u8 || b == 45u8 || b == 46u8 {
+        let q = f_skip_ws(src, p1, lim)
+        if q < lim && ((src[q] >= 48u8 && src[q] <= 57u8) || src[q] == 43u8 || src[q] == 45u8) {
+            let q1 = f_skip_token(src, q, lim)
+            let q2 = f_skip_ws(src, q1, lim)
+            if q2 < lim && src[q2] == 82u8 && (q2 + 1u64 >= lim || f_is_delim(src[q2 + 1u64])) {
+                return .Some(q2 + 1u64)
+            }
+        }
+    }
+    .Some(p1)
+}
+
+priv fn f_parse_uint(src: [u8], p0: u64, lim: u64) -> (u64, u64) {
+    let p = f_skip_ws(src, p0, lim)
+    let acc: u64 = 0u64
+    let start = p
+    while p < lim {
+        let b = src[p]
+        if b >= 48u8 && b <= 57u8 {
+            if acc <= 0xFFFF_FFFF_FFFFu64 { acc = acc * 10u64 + (b - 48u8).to_u64() }
+            p += 1u64
+        } else { break }
+    }
+    if p == start { return (0xFFFF_FFFF_FFFF_FFFFu64, p0) }
+    (acc, p)
+}
+
+priv fn f_parse_int(src: [u8], p0: u64, lim: u64) -> Option<i64> {
+    let p = f_skip_ws(src, p0, lim)
+    if p >= lim { return .None }
+    let neg = false
+    let q = p
+    if src[q] == 45u8 { neg = true; q += 1u64 }
+    else if src[q] == 43u8 { q += 1u64 }
+    let (mag, qend) = f_parse_uint(src, q, lim)
+    if qend == q { return .None }
+    let v = mag.to_i64()
+    .Some(if neg { -v } else { v })
+}
+
+priv fn f_starts_kw(src: [u8], p: u64, lim: u64, lit: [u8]) -> bool {
+    let n = lit.len()
+    if p + n > lim { return false }
+    if !std.bytes.eq(src[p..(p + n)], lit) { return false }
+    p + n == lim || f_is_delim(src[p + n])
+}
+
+priv fn f_store_box(cv: Option<CVal>, src: [u8], vs: u64, ve: u64) -> Option<CVal> {
+    if cv is .Some(_) { return cv }
+    if f_starts_kw(src, vs, ve, b"null") { return .None }
+    .Some(CVal { src: 1u8, start: vs, end: ve, oid: 0u32 })
+}
+
+priv fn parse_cnode_fast(src: [u8], start: u64, lim: u64, need_leaf_fields: bool) -> Option<CNode> fails { Error } {
+    let p0 = f_skip_ws(src, start, lim)
+    if p0 + 1u64 >= lim || src[p0] != 60u8 || src[p0 + 1u64] != 60u8 { return .None }
+    let p = p0 + 2u64
+    let is_page = false
+    let is_pages = false
+    let has_type = false
+    let kids: CKids = ckids_new()
+    let has_kids = false
+    let declared: Option<i64> = .None
+    let has_count = false
+    let own_mb: Option<CVal> = .None
+    let own_cb: Option<CVal> = .None
+    let own_res: Option<CVal> = .None
+    let has_mb = false
+    let has_cb = false
+    let has_res = false
+    let own_rot: Option<i64> = .None
+    let has_rot = false
+    let cur = p
+    while true {
+        let q = f_skip_ws(src, cur, lim)
+        if q + 1u64 >= lim { return .None }
+        if src[q] == 62u8 && src[q + 1u64] == 62u8 {
+            if !has_type { return .None }
+            return .Some(CNode { is_page: is_page, is_pages: is_pages, kids: move kids, declared: declared,
+                own_mb: own_mb, own_cb: own_cb, own_res: own_res, own_rot: own_rot })
+        }
+        if src[q] != 47u8 { return .None }
+        let ks = q + 1u64
+        let ke = f_skip_token(src, q, lim) - 1u64
+        let klen = ke - ks + 1u64
+        let v = f_skip_ws(src, ke + 1u64, lim)
+        if v >= lim { return .None }
+        let key_end_next: u64 = 0u64
+        let _ = key_end_next
+        let is_type = klen == 4u64 && span_bytes_eq(src, ks, 4u64, b"Type")
+        let is_kids = klen == 4u64 && span_bytes_eq(src, ks, 4u64, b"Kids")
+        let is_count = klen == 5u64 && span_bytes_eq(src, ks, 5u64, b"Count")
+        let is_rotate = klen == 6u64 && span_bytes_eq(src, ks, 6u64, b"Rotate")
+        let is_cb = klen == 7u64 && span_bytes_eq(src, ks, 7u64, b"CropBox")
+        let is_mb = klen == 8u64 && span_bytes_eq(src, ks, 8u64, b"MediaBox")
+        let is_res = klen == 9u64 && span_bytes_eq(src, ks, 9u64, b"Resources")
+        if is_type && !has_type {
+            if src[v] != 47u8 { return .None }
+            let ns = v + 1u64
+            let ne = f_skip_token(src, v, lim)
+            let nlen = ne - ns
+            if nlen == 4u64 && span_bytes_eq(src, ns, 4u64, b"Page") {
+                is_page = true
+                has_type = true
+                if !need_leaf_fields {
+                    return .Some(CNode { is_page: true, is_pages: false, kids: ckids_new(), declared: .None,
+                        own_mb: .None, own_cb: .None, own_res: .None, own_rot: .None })
+                }
+            } else if nlen == 5u64 && span_bytes_eq(src, ns, 5u64, b"Pages") { is_pages = true }
+            has_type = true
+            cur = ne
+            continue
+        }
+        if is_kids && !has_kids {
+            if src[v] != 91u8 { return .None }
+            let rp = v + 1u64
+            let done = false
+            while !done {
+                let a = f_skip_ws(src, rp, lim)
+                if a >= lim { return .None }
+                if src[a] == 93u8 { rp = a + 1u64; done = true; continue }
+                let (num, p1) = f_parse_uint(src, a, lim)
+                if p1 == a || num > 0xFFFF_FFFFu64 { return .None }
+                let (gen, p2) = f_parse_uint(src, p1, lim)
+                if p2 == p1 || gen > 65535u64 { return .None }
+                let r = f_skip_ws(src, p2, lim)
+                if r >= lim || src[r] != 82u8 || (r + 1u64 < lim && !f_is_delim(src[r + 1u64])) { return .None }
+                ckids_push(mut kids, num.to_u32(), gen.to_u16())
+                rp = r + 1u64
+            }
+            has_kids = true
+            cur = rp
+            continue
+        }
+        if is_count && !has_count {
+            match f_parse_int(src, v, lim) {
+                .Some(cv) => { declared = .Some(cv); has_count = true }
+                .None => return .None
+            }
+            cur = f_skip_token(src, v, lim)
+            continue
+        }
+        if is_rotate && !has_rot {
+            if f_starts_kw(src, v, lim, b"null") { cur = v + 4u64; has_rot = true; continue }
+            match f_parse_int(src, v, lim) {
+                .Some(rv) => { own_rot = .Some(rv); has_rot = true }
+                .None => { return .None }
+            }
+            cur = f_skip_token(src, v, lim)
+            continue
+        }
+        let ve = f_skip_value(src, v, lim, 1u64)?
+        if is_mb && !has_mb { own_mb = f_store_box(own_mb, src, v, ve); has_mb = true }
+        else if is_cb && !has_cb { own_cb = f_store_box(own_cb, src, v, ve); has_cb = true }
+        else if is_res && !has_res { own_res = f_store_box(own_res, src, v, ve); has_res = true }
+        cur = ve
+    }
+    .None
+}
+
+priv fn try_page_at_compact(data: [u8], mut doc: Doc, target: u64) -> Option<PageInfo> fails { Error } {
+    let .Some((root_num, root_gen)) = doc.root_ref else { return .None }
+    if !xref_gen_matches(doc, root_num, root_gen) { return .None }
+    let root_id = get_obj(data, mut doc, root_num)?
+    let .Some(tid) = dict_get(data, doc.arena, doc.objstm_pool.view_of(), root_id, "Type") else { return .None }
+    if !obj_is_name(data, doc.arena, doc.objstm_pool.view_of(), tid, "Catalog") { return .None }
+    let .Some(pages_ref_id) = dict_get(data, doc.arena, doc.objstm_pool.view_of(), root_id, "Pages") else { return .None }
+    let .Ref { num: pages_num, gen: pages_gen } = arena_get(doc.arena, pages_ref_id) else { return .None }
+    let n_xref = doc.xref.len()
+    let visited: Vec<u8> = Vec.filled(n_xref, 0u8)
+    let root_idx = root_num.to_u64()
+    if root_idx >= n_xref { return .None }
+    visited[root_idx] = 1
+    let pages_idx = pages_num.to_u64()
+    if pages_idx == root_idx { fail .CycleDetected { obj_num: pages_num.to_u64() } }
+    if pages_idx >= n_xref { fail .ObjectNotFound { obj_num: pages_idx } }
+    if !xref_gen_matches(doc, pages_num, pages_gen) { return .None }
+    let pages_id = get_obj(data, mut doc, pages_num)?
+    let .Some(root_node) = arena_node_to_cnode(data, mut doc, pages_id)? else { return .None }
+    visited[pages_idx] = 1
+    let empty_inh = CInh { mediabox: .None, cropbox: .None, resources: .None, rotate: .None }
+    let root_inh = cm_merge_inh(root_node, empty_inh)
+    let root_kids = root_node.kids
+    let stack: Vec<CFrame> = Vec.with_capacity(32)
+    if ckids_len(root_kids) > 0u64 {
+        stack.push(CFrame { inh: root_inh, kids: root_kids, next: 0u64 })
+    }
+    let remaining = target
+    while stack.len() > 0u64 {
+        let fi = stack.len() - 1u64
+        let cur_kids = stack[fi].kids
+        let nkids = ckids_len(cur_kids)
+        let nxt = stack[fi].next
+        if nxt >= nkids {
+            stack.truncate(fi)
+            continue
+        }
+        let kid = ckids_get(cur_kids, nxt)
+        let cur_inh = stack[fi].inh
+        if nxt + 1u64 >= nkids {
+            stack.truncate(fi)
+        } else {
+            stack[fi].next = nxt + 1u64
+        }
+        let knum = kid.0
+        let kgen = kid.1
+        let kid_idx = knum.to_u64()
+        if kid_idx >= visited.len() {
+            fail .ObjectNotFound { obj_num: kid_idx }
+        }
+        if visited[kid_idx] != 0 {
+            fail .CycleDetected { obj_num: kid_idx }
+        }
+        if !xref_gen_matches(doc, knum, kgen) {
+            fail .ObjectNotFound { obj_num: kid_idx }
+        }
+        let entry = doc.xref[kid_idx]
+        if !(entry.kind is .Compressed) { return .None }
+        let stm_num = clamp_u32_pages(entry.field2)
+        let slot_idx = entry.field3.to_u64()
+        let (sstart, send) = locate_objstm_slot(data, mut doc, stm_num, slot_idx, knum, 1u64)?
+        let src = doc.objstm_pool.view_of()
+        let .Some(child) = parse_cnode_fast(src, sstart, send, remaining == 0u64)? else { return .None }
+        if child.is_pages {
+            if child.declared is .Some(cdv) {
+                if cdv > 0i64 && remaining >= cdv.to_u64() && remaining > 0u64 {
+                    remaining -= cdv.to_u64()
+                    continue
+                }
+            }
+            visited[kid_idx] = 1
+            let next_inh = cm_merge_inh(child, cur_inh)
+            let child_kids = child.kids
+            if ckids_len(child_kids) > 0u64 {
+                stack.push(CFrame { inh: next_inh, kids: child_kids, next: 0u64 })
+            }
+            continue
+        }
+        if !child.is_page {
+            fail .InvalidPageTree { msg: "unexpected /Type in page tree" }
+        }
+        visited[kid_idx] = 1
+        if remaining == 0u64 {
+            let (has_mb, mb_id) = cm_attr_final(data, mut doc, child.own_mb, cur_inh.mediabox)?
+            let (has_cb, cb_id) = cm_attr_final(data, mut doc, child.own_cb, cur_inh.cropbox)?
+            let (has_res, res_id) = cm_attr_final(data, mut doc, child.own_res, cur_inh.resources)?
+            let has_rot = child.own_rot is .Some(_)
+            let eff_rot = if child.own_rot is .Some(_) { child.own_rot } else { cur_inh.rotate }
+            return .Some(PageInfo {
+                obj_num: knum, gen: kgen,
+                has_mediabox: has_mb, has_cropbox: has_cb, has_resources: has_res, has_rotate: has_rot,
+                inh_mediabox: mb_id, inh_cropbox: cb_id, inh_resources: res_id, inh_rotate: eff_rot
+            })
+        }
+        remaining -= 1u64
+    }
+    fail .InvalidPageTree { msg: "page index out of range" }
+}
+
+priv fn page_at_slow(data: [u8], mut doc: Doc, target: u64) -> PageInfo fails { Error } {
     let .Some((root_num, root_gen)) = doc.root_ref else {
         fail .InvalidTrailer
     }

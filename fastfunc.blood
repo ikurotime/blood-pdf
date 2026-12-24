@@ -668,7 +668,7 @@ pub fn fast_map_try_paint(mut c: Canvas, sh: Shading, ctm: Matrix, mask_cov: [f3
                 let roff = lr * row_len
                 let col = 0u64
                 while col < bw {
-                    if fm.map_kind == 0u8 && bw - col >= 4u64 {
+                    if (fm.map_kind == 0u8 || fm.map_kind == 2u8 || fm.map_kind == 3u8) && bw - col >= 4u64 {
                         let uxs: [f64; 4] = [0.0; 4]
                         let uys: [f64; 4] = [0.0; 4]
                         for lane in 0..4u64 {
@@ -701,7 +701,7 @@ pub fn fast_map_try_paint(mut c: Canvas, sh: Shading, ctm: Matrix, mask_cov: [f3
             let py = (y0 + row.to_i64()).to_f64() + 0.5
             let col: u64 = 0u64
             while col < bw {
-                if fm.map_kind == 0u8 && bw - col >= 4u64 {
+                if (fm.map_kind == 0u8 || fm.map_kind == 2u8 || fm.map_kind == 3u8) && bw - col >= 4u64 {
                     let uxs: [f64; 4] = [0.0; 4]
                     let uys: [f64; 4] = [0.0; 4]
                     for lane in 0..4u64 {
@@ -788,7 +788,8 @@ pub struct EnigmaRound {
 pub struct FastEnigma {
     pub rounds: Vec<EnigmaRound>,
     pub tail_ops: Vec<PsOp>,
-    pub split: u64
+    pub split: u64,
+    pub mod_pure_add: bool
 }
 
 @overflow(wrap)
@@ -1055,7 +1056,11 @@ pub fn try_fast_enigma(f: PdfFunc) -> Option<FastEnigma> {
     if tail_ops.len() < 4u64 { return .None }
     let split: u64 = rounds.len()
     while split > 0u64 && (rounds[split - 1u64].flags & 4u8) != 0u8 { split -= 1u64 }
-    let fe = FastEnigma { rounds: rounds, tail_ops: tail_ops, split: split }
+    let mod_pure_add = true
+    for i in 0..split {
+        if (rounds[i].flags & 6u8) != 0u8 { mod_pure_add = false }
+    }
+    let fe = FastEnigma { rounds: rounds, tail_ops: tail_ops, split: split, mod_pure_add: mod_pure_add }
     // End-to-end verify compiled scalar evaluator against the original calls on samples.
     let samples: [[f64; 2]; 3] = [[0.5, 0.5], [123.7, 45.2], [999.1, 1.9]]
     for p in 0..3u64 {
@@ -1269,6 +1274,54 @@ pub fn fast_enigma_try_paint(mut c: Canvas, sh: Shading, ctm: Matrix, mask_cov: 
     true
 }
 
+@inline
+@overflow(wrap)
+fn enigma_mod_f32(t: simd<f32, 8>, m: simd<f32, 8>, inv: simd<f32, 8>) -> simd<f32, 8> {
+    let magic = std.simd.f32x8.splat(8388608.0f32)
+    let q = (t * inv + magic) - magic
+    let r0 = t - q * m
+    let zero = std.simd.f32x8.splat(0.0f32)
+    std.simd.f32x8.select(r0 < zero, r0 + m, r0)
+}
+
+@overflow(wrap)
+fn enigma_run_vec_quad_f32(rounds: [EnigmaRound], start: u64, end: u64,
+    ax0: simd<i32, 8>, ay0: simd<i32, 8>,
+    bx0: simd<i32, 8>, by0: simd<i32, 8>,
+    cx0: simd<i32, 8>, cy0: simd<i32, 8>,
+    dx0: simd<i32, 8>, dy0: simd<i32, 8>)
+    -> (simd<i32, 8>, simd<i32, 8>, simd<i32, 8>, simd<i32, 8>,
+        simd<i32, 8>, simd<i32, 8>, simd<i32, 8>, simd<i32, 8>) {
+    let ax: simd<f32, 8> = std.simd.i32x8.to_f32(ax0); let ay: simd<f32, 8> = std.simd.i32x8.to_f32(ay0)
+    let bx: simd<f32, 8> = std.simd.i32x8.to_f32(bx0); let by: simd<f32, 8> = std.simd.i32x8.to_f32(by0)
+    let cx: simd<f32, 8> = std.simd.i32x8.to_f32(cx0); let cy: simd<f32, 8> = std.simd.i32x8.to_f32(cy0)
+    let dx: simd<f32, 8> = std.simd.i32x8.to_f32(dx0); let dy: simd<f32, 8> = std.simd.i32x8.to_f32(dy0)
+    for i in start..end {
+        let r = rounds[i]
+        let m: simd<f32, 8> = std.simd.f32x8.splat(r.m.to_f32())
+        let inv: simd<f32, 8> = std.simd.f32x8.splat(r.inv * 1.000002f32)
+        let k: simd<f32, 8> = std.simd.f32x8.splat(r.k.to_f32())
+        let lin = std.simd.boolx8.splat((r.flags & 1u8) != 0u8)
+        let c: simd<f32, 8> = std.simd.f32x8.splat(r.c.to_f32())
+        let af = std.simd.f32x8.fma(ay, std.simd.f32x8.select(lin, c, ay), k)
+        let bf = std.simd.f32x8.fma(by, std.simd.f32x8.select(lin, c, by), k)
+        let cf = std.simd.f32x8.fma(cy, std.simd.f32x8.select(lin, c, cy), k)
+        let df = std.simd.f32x8.fma(dy, std.simd.f32x8.select(lin, c, dy), k)
+        let at = enigma_mod_f32(ax + af, m, inv)
+        let bt = enigma_mod_f32(bx + bf, m, inv)
+        let ct = enigma_mod_f32(cx + cf, m, inv)
+        let dt = enigma_mod_f32(dx + df, m, inv)
+        ax = ay; ay = at
+        bx = by; by = bt
+        cx = cy; cy = ct
+        dx = dy; dy = dt
+    }
+    (std.simd.f32x8.to_i32(ax), std.simd.f32x8.to_i32(ay),
+     std.simd.f32x8.to_i32(bx), std.simd.f32x8.to_i32(by),
+     std.simd.f32x8.to_i32(cx), std.simd.f32x8.to_i32(cy),
+     std.simd.f32x8.to_i32(dx), std.simd.f32x8.to_i32(dy))
+}
+
 @overflow(wrap)
 fn enigma_run_vec_quad(rounds: [EnigmaRound], start: u64, end: u64,
     ax0: simd<i32, 8>, ay0: simd<i32, 8>,
@@ -1357,11 +1410,19 @@ fn enigma_render_group32(fe: FastEnigma, xs: [i32; 32], ys: [i32; 32], cnt: u64,
     let by: [i32; 8] = [ys[8], ys[9], ys[10], ys[11], ys[12], ys[13], ys[14], ys[15]]
     let cy: [i32; 8] = [ys[16], ys[17], ys[18], ys[19], ys[20], ys[21], ys[22], ys[23]]
     let dy: [i32; 8] = [ys[24], ys[25], ys[26], ys[27], ys[28], ys[29], ys[30], ys[31]]
-    let (pax, pay, pbx, pby, pcx, pcy, pdx, pdy) = enigma_run_vec_quad(fe.rounds.view_of(), 0u64, fe.split,
-        std.simd.i32x8.from_array(ax), std.simd.i32x8.from_array(ay),
-        std.simd.i32x8.from_array(bx), std.simd.i32x8.from_array(by),
-        std.simd.i32x8.from_array(cx), std.simd.i32x8.from_array(cy),
-        std.simd.i32x8.from_array(dx), std.simd.i32x8.from_array(dy))
+    let (pax, pay, pbx, pby, pcx, pcy, pdx, pdy) = if fe.mod_pure_add && fe.split > 0u64 {
+        enigma_run_vec_quad_f32(fe.rounds.view_of(), 0u64, fe.split,
+            std.simd.i32x8.from_array(ax), std.simd.i32x8.from_array(ay),
+            std.simd.i32x8.from_array(bx), std.simd.i32x8.from_array(by),
+            std.simd.i32x8.from_array(cx), std.simd.i32x8.from_array(cy),
+            std.simd.i32x8.from_array(dx), std.simd.i32x8.from_array(dy))
+    } else {
+        enigma_run_vec_quad(fe.rounds.view_of(), 0u64, fe.split,
+            std.simd.i32x8.from_array(ax), std.simd.i32x8.from_array(ay),
+            std.simd.i32x8.from_array(bx), std.simd.i32x8.from_array(by),
+            std.simd.i32x8.from_array(cx), std.simd.i32x8.from_array(cy),
+            std.simd.i32x8.from_array(dx), std.simd.i32x8.from_array(dy))
+    }
     let s0x: [i16; 16] = [0i16; 16]; let s0y: [i16; 16] = [0i16; 16]
     let s1x: [i16; 16] = [0i16; 16]; let s1y: [i16; 16] = [0i16; 16]
     for lane in 0..8u64 {
@@ -1423,14 +1484,9 @@ fn enigma_fill_row32(fe: FastEnigma, inv: Matrix, inv_s: Matrix, x0: i64, y0: i6
 
 @inline
 fn fast_sin_deg4(x: simd<f64, 4>) -> simd<f64, 4> {
-    let xa: [f64; 4] = std.simd.f64x4.to_array(x)
-    let qa: [f64; 4] = [
-        std.f64.floor(xa[0] / 360.0 + 0.5),
-        std.f64.floor(xa[1] / 360.0 + 0.5),
-        std.f64.floor(xa[2] / 360.0 + 0.5),
-        std.f64.floor(xa[3] / 360.0 + 0.5)
-    ]
-    let q = std.simd.f64x4.from_array(qa)
+    let magic = std.simd.f64x4.splat(6755399441055744.0)
+    let v = x * std.simd.f64x4.splat(1.0 / 360.0) + std.simd.f64x4.splat(0.5)
+    let q = (v + magic) - magic
     let r = x - q * std.simd.f64x4.splat(360.0)
     let r90 = std.simd.f64x4.splat(90.0)
     let rm90 = std.simd.f64x4.splat(-90.0)
@@ -1447,7 +1503,253 @@ fn fast_sin_deg4(x: simd<f64, 4>) -> simd<f64, 4> {
     rd * (std.simd.f64x4.splat(1.0) + x2 * p4)
 }
 
+fn fast_map_eval4_k3(fm: FastMap, ux: [f64; 4], uy: [f64; 4], mut st: [f64; 64], mut dst: [f32], off: u64) {
+    let uxv = std.simd.f64x4.from_array(ux)
+    let uyv = std.simd.f64x4.from_array(uy)
+    let mut_zx = std.simd.f64x4.splat(0.0)
+    let mut_zy = std.simd.f64x4.splat(0.0)
+    let ns = std.simd.i32x4.splat(0i32)
+    let one = std.simd.i32x4.splat(1i32)
+    let zero_i = std.simd.i32x4.splat(0i32)
+    let forced: [i32; 4] = [-1i32; 4]
+    let four = std.simd.f64x4.splat(4.0)
+    let kk = std.simd.f64x4.splat(fm.map_k)
+    let iters = fm.iters
+    let trap = fm.trap
+    let trap_from = fm.trap_from
+    let trap_k = fm.trap_k
+    let trap_u = fm.trap_u
+    let alive = std.simd.boolx4.splat(true)
+    let i: u64 = 0u64
+    while i < iters && std.simd.boolx4.any(alive) {
+        let zx = mut_zx
+        let zy = mut_zy
+        let mag = zx * zx + zy * zy
+        let active = alive & (mag < four)
+        let am = std.simd.boolx4.bitmask(active)
+        if am == 0u32 { alive = active; break }
+        let q = zx * zx - zy * zy
+        let nzx = q + uxv
+        let nzy = zx * std.simd.f64x4.abs(zy) * kk + uyv
+        let nsv = ns + std.simd.i32x4.select(active, one, zero_i)
+        let fixed = active & (nzx == zx) & (nzy == zy)
+        let fmask = std.simd.boolx4.bitmask(fixed)
+        let keep = active
+        if trap && i >= trap_from {
+            let txv = nzx * std.simd.f64x4.splat(trap_k)
+            let tyv = nzy * std.simd.f64x4.splat(trap_k)
+            let prod = fast_sin_deg4(txv) * fast_sin_deg4(tyv)
+            let hit = active & (prod > std.simd.f64x4.splat(trap_u))
+            let hm = std.simd.boolx4.bitmask(hit)
+            if hm == 0u32 && fmask == 0u32 {
+                mut_zx = nzx
+                mut_zy = nzy
+                ns = nsv
+                alive = active
+            } else {
+                let ka: [bool; 4] = [false; 4]
+                let nsa: [i32; 4] = std.simd.i32x4.to_array(nsv)
+                for l in 0..4u64 {
+                    if (am & (1u32 << l.to_u32())) != 0u32 {
+                        if (hm & (1u32 << l.to_u32())) != 0u32 {
+                            forced[l] = nsa[l]
+                        } else if (fmask & (1u32 << l.to_u32())) != 0u32 {
+                            forced[l] = -2i32
+                        } else {
+                            ka[l] = true
+                        }
+                    }
+                }
+                let keep2 = std.simd.boolx4.from_array(ka)
+                mut_zx = std.simd.f64x4.select(keep2, nzx, zx)
+                mut_zy = std.simd.f64x4.select(keep2, nzy, zy)
+                ns = nsv
+                alive = keep2
+            }
+        } else if fmask != 0u32 {
+            let ka: [bool; 4] = [false; 4]
+            let nsa: [i32; 4] = std.simd.i32x4.to_array(nsv)
+            let nzxa = std.simd.f64x4.to_array(nzx)
+            let nzya = std.simd.f64x4.to_array(nzy)
+            for l in 0..4u64 {
+                if (am & (1u32 << l.to_u32())) != 0u32 {
+                    ka[l] = true
+                    if (fmask & (1u32 << l.to_u32())) != 0u32 {
+                        if trap && i < trap_from {
+                            let s1 = fast_sin_deg(nzxa[l] * trap_k)
+                            let s2 = fast_sin_deg(nzya[l] * trap_k)
+                            if s1 * s2 > trap_u {
+                                forced[l] = (trap_from + 1u64).to_i32()
+                            } else {
+                                forced[l] = -2i32
+                            }
+                        } else {
+                            forced[l] = -2i32
+                        }
+                        ka[l] = false
+                    }
+                }
+            }
+            let keep2 = std.simd.boolx4.from_array(ka)
+            mut_zx = std.simd.f64x4.select(keep2, nzx, zx)
+            mut_zy = std.simd.f64x4.select(keep2, nzy, zy)
+            ns = nsv
+            alive = keep2
+            let _ = nsa
+        } else {
+            mut_zx = std.simd.f64x4.select(keep, nzx, zx)
+            mut_zy = std.simd.f64x4.select(keep, nzy, zy)
+            ns = nsv
+            alive = keep
+        }
+        i += 1u64
+    }
+    let nsa: [i32; 4] = std.simd.i32x4.to_array(ns)
+    for l in 0..4u64 {
+        let f = forced[l]
+        let col = if f == -2i32 {
+            Color.new(0.0, 0.0, 0.0)
+        } else if f >= 0i32 {
+            fast_map_palette(fm, f.to_u64(), mut st)
+        } else {
+            fast_map_palette(fm, nsa[l].to_u64(), mut st)
+        }
+        let di = off + l * 3u64
+        dst[di] = col.r.to_f32()
+        dst[di + 1u64] = col.g.to_f32()
+        dst[di + 2u64] = col.b.to_f32()
+    }
+}
+
+fn fast_map_eval4_k2(fm: FastMap, ux: [f64; 4], uy: [f64; 4], mut st: [f64; 64], mut dst: [f32], off: u64) {
+    let uxv = std.simd.f64x4.from_array(ux)
+    let uyv = std.simd.f64x4.from_array(uy)
+    let mut_zx = std.simd.f64x4.splat(0.0)
+    let mut_zy = std.simd.f64x4.splat(0.0)
+    let ns = std.simd.i32x4.splat(0i32)
+    let one = std.simd.i32x4.splat(1i32)
+    let zero_i = std.simd.i32x4.splat(0i32)
+    let forced: [i32; 4] = [-1i32; 4]
+    let four = std.simd.f64x4.splat(4.0)
+    let kk = std.simd.f64x4.splat(fm.map_k)
+    let iters = fm.iters
+    let trap = fm.trap
+    let trap_from = fm.trap_from
+    let trap_k = fm.trap_k
+    let trap_u = fm.trap_u
+    let alive = std.simd.boolx4.splat(true)
+    let i: u64 = 0u64
+    while i < iters && std.simd.boolx4.any(alive) {
+        let zx = mut_zx
+        let zy = mut_zy
+        let mag = zx * zx + zy * zy
+        let active = alive & (mag < four)
+        let am = std.simd.boolx4.bitmask(active)
+        if am == 0u32 { alive = active; break }
+        let q = zx * zx - zy * zy
+        let nzx = std.simd.f64x4.abs(q) + uxv
+        let nzy = zx * zy * kk + uyv
+        let nsv = ns + std.simd.i32x4.select(active, one, zero_i)
+        let fixed = active & (nzx == zx) & (nzy == zy)
+        let fmask = std.simd.boolx4.bitmask(fixed)
+        let keep = active
+        if trap && i >= trap_from {
+            let txv = nzx * std.simd.f64x4.splat(trap_k)
+            let tyv = nzy * std.simd.f64x4.splat(trap_k)
+            let prod = fast_sin_deg4(txv) * fast_sin_deg4(tyv)
+            let hit = active & (prod > std.simd.f64x4.splat(trap_u))
+            let hm = std.simd.boolx4.bitmask(hit)
+            if hm == 0u32 && fmask == 0u32 {
+                mut_zx = nzx
+                mut_zy = nzy
+                ns = nsv
+                alive = active
+            } else {
+                let ka: [bool; 4] = [false; 4]
+                let nsa: [i32; 4] = std.simd.i32x4.to_array(nsv)
+                for l in 0..4u64 {
+                    if (am & (1u32 << l.to_u32())) != 0u32 {
+                        if (hm & (1u32 << l.to_u32())) != 0u32 {
+                            forced[l] = nsa[l]
+                        } else if (fmask & (1u32 << l.to_u32())) != 0u32 {
+                            forced[l] = -2i32
+                        } else {
+                            ka[l] = true
+                        }
+                    }
+                }
+                let keep2 = std.simd.boolx4.from_array(ka)
+                mut_zx = std.simd.f64x4.select(keep2, nzx, zx)
+                mut_zy = std.simd.f64x4.select(keep2, nzy, zy)
+                ns = nsv
+                alive = keep2
+            }
+        } else if fmask != 0u32 {
+            let ka: [bool; 4] = [false; 4]
+            let nsa: [i32; 4] = std.simd.i32x4.to_array(nsv)
+            let nzxa = std.simd.f64x4.to_array(nzx)
+            let nzya = std.simd.f64x4.to_array(nzy)
+            for l in 0..4u64 {
+                if (am & (1u32 << l.to_u32())) != 0u32 {
+                    ka[l] = true
+                    if (fmask & (1u32 << l.to_u32())) != 0u32 {
+                        if trap && i < trap_from {
+                            let s1 = fast_sin_deg(nzxa[l] * trap_k)
+                            let s2 = fast_sin_deg(nzya[l] * trap_k)
+                            if s1 * s2 > trap_u {
+                                forced[l] = (trap_from + 1u64).to_i32()
+                            } else {
+                                forced[l] = -2i32
+                            }
+                        } else {
+                            forced[l] = -2i32
+                        }
+                        ka[l] = false
+                    }
+                }
+            }
+            let keep2 = std.simd.boolx4.from_array(ka)
+            mut_zx = std.simd.f64x4.select(keep2, nzx, zx)
+            mut_zy = std.simd.f64x4.select(keep2, nzy, zy)
+            ns = nsv
+            alive = keep2
+            let _ = nsa
+        } else {
+            mut_zx = std.simd.f64x4.select(keep, nzx, zx)
+            mut_zy = std.simd.f64x4.select(keep, nzy, zy)
+            ns = nsv
+            alive = keep
+        }
+        i += 1u64
+    }
+    let nsa: [i32; 4] = std.simd.i32x4.to_array(ns)
+    for l in 0..4u64 {
+        let f = forced[l]
+        let col = if f == -2i32 {
+            Color.new(0.0, 0.0, 0.0)
+        } else if f >= 0i32 {
+            fast_map_palette(fm, f.to_u64(), mut st)
+        } else {
+            fast_map_palette(fm, nsa[l].to_u64(), mut st)
+        }
+        let di = off + l * 3u64
+        dst[di] = col.r.to_f32()
+        dst[di + 1u64] = col.g.to_f32()
+        dst[di + 2u64] = col.b.to_f32()
+    }
+}
+
 fn fast_map_eval4(fm: FastMap, ux: [f64; 4], uy: [f64; 4], mut st: [f64; 64], mut dst: [f32], off: u64) {
+    if fm.map_kind == 3u8 {
+        fast_map_eval4_k3(fm, ux, uy, mut st, mut dst, off)
+    } else if fm.map_kind == 2u8 {
+        fast_map_eval4_k2(fm, ux, uy, mut st, mut dst, off)
+    } else {
+        fast_map_eval4_k0(fm, ux, uy, mut st, mut dst, off)
+    }
+}
+
+fn fast_map_eval4_k0(fm: FastMap, ux: [f64; 4], uy: [f64; 4], mut st: [f64; 64], mut dst: [f32], off: u64) {
     let uxv = std.simd.f64x4.from_array(ux)
     let uyv = std.simd.f64x4.from_array(uy)
     let mut_zx = std.simd.f64x4.splat(0.0)

@@ -264,6 +264,27 @@ pub fn fill_edges(path: Path, ctm: Matrix) -> Vec<Edge> {
     let edges: Vec<Edge> = Vec.with_capacity(64)
     for sub in path.subs {
         if sub.segs.len() == 0u64 { continue }
+        let all_line = true
+        for si in 0..sub.segs.len() {
+            match sub.segs[si] { .Line { .. } => {}, .Cubic { .. } => { all_line = false; break } }
+        }
+        if all_line {
+            let (sx, sy) = ctm.apply(sub.sx, sub.sy)
+            let px = sx
+            let py = sy
+            for si in 0..sub.segs.len() {
+                match sub.segs[si] {
+                    .Line { x, y } => {
+                        let (qx, qy) = ctm.apply(x, y)
+                        push_edge(mut edges, px, py, qx, qy)
+                        px = qx; py = qy
+                    },
+                    _ => {}
+                }
+            }
+            if px != sx || py != sy { push_edge(mut edges, px, py, sx, sy) }
+            continue
+        }
         let pts: Vec<Pt> = Vec.with_capacity(16)
         flatten_subpath(sub, ctm, mut pts)
         let n = pts.len()
@@ -1085,7 +1106,16 @@ pub struct Canvas {
     pub clip_y1: u64,
     pub clip_active: Vec<u32>,
     pub pat_cache: Map<str, Tile>,
-    pub form_cache: Map<str, FormTex>
+    pub form_cache: Map<str, FormTex>,
+    pub dot_cov: Vec<f32>,
+    pub dot_active: Vec<u32>,
+    pub dot_open: bool,
+    pub dot_r: f64,
+    pub dot_g: f64,
+    pub dot_b: f64,
+    pub dot_alpha: f64,
+    pub dot_blend: u8,
+    pub dot_area: f64
 }
 
 pub fn Canvas.new(w: u64, h: u64) -> Canvas {
@@ -1095,7 +1125,7 @@ pub fn Canvas.new(w: u64, h: u64) -> Canvas {
     let a: Vec<u8> = Vec.filled(n, 255u8)
     let active: Vec<u32> = Vec.with_capacity(n)
     for i in 0..n { active.push(i.to_u32()) }
-    Canvas { w: w, h: h, rgb: move rgb, clip: move clip, a: move a, knockout: false, opaque: true, clip_x0: 0u64, clip_y0: 0u64, clip_x1: w, clip_y1: h, clip_active: move active, pat_cache: Map.new<str, Tile>(), form_cache: Map.new<str, FormTex>() }
+    Canvas { w: w, h: h, rgb: move rgb, clip: move clip, a: move a, knockout: false, opaque: true, clip_x0: 0u64, clip_y0: 0u64, clip_x1: w, clip_y1: h, clip_active: move active, pat_cache: Map.new<str, Tile>(), form_cache: Map.new<str, FormTex>(), dot_cov: [], dot_active: [], dot_open: false, dot_r: 0.0, dot_g: 0.0, dot_b: 0.0, dot_alpha: 1.0, dot_blend: 0u8, dot_area: 0.0 }
 }
 
 pub fn Canvas.new_transparent(w: u64, h: u64) -> Canvas {
@@ -1105,7 +1135,7 @@ pub fn Canvas.new_transparent(w: u64, h: u64) -> Canvas {
     let a: Vec<u8> = Vec.filled(n, 0u8)
     let active: Vec<u32> = Vec.with_capacity(n)
     for i in 0..n { active.push(i.to_u32()) }
-    Canvas { w: w, h: h, rgb: move rgb, clip: move clip, a: move a, knockout: false, opaque: false, clip_x0: 0u64, clip_y0: 0u64, clip_x1: w, clip_y1: h, clip_active: move active, pat_cache: Map.new<str, Tile>(), form_cache: Map.new<str, FormTex>() }
+    Canvas { w: w, h: h, rgb: move rgb, clip: move clip, a: move a, knockout: false, opaque: false, clip_x0: 0u64, clip_y0: 0u64, clip_x1: w, clip_y1: h, clip_active: move active, pat_cache: Map.new<str, Tile>(), form_cache: Map.new<str, FormTex>(), dot_cov: [], dot_active: [], dot_open: false, dot_r: 0.0, dot_g: 0.0, dot_b: 0.0, dot_alpha: 1.0, dot_blend: 0u8, dot_area: 0.0 }
 }
 
 fn blend_channel(mode: u8, s: f64, d: f64) -> f64 {
@@ -1407,49 +1437,179 @@ fn paint_axis_rect_dev(mut c: Canvas, x0: f64, y0: f64, x1: f64, y1: f64, color:
     }
 }
 
+fn rect_sub_bounds(sub: SubPath, ctm: Matrix) -> Option<(f64, f64, f64, f64)> {
+    let n = sub.segs.len()
+    if n < 4u64 || n > 8u64 { return .None }
+    let xs: [f64; 9] = [0.0; 9]
+    let ys: [f64; 9] = [0.0; 9]
+    xs[0] = sub.sx; ys[0] = sub.sy
+    let px = sub.sx
+    let py = sub.sy
+    let cnt: u64 = 1u64
+    for i in 0..n {
+        match sub.segs[i] {
+            .Line { x, y } => {
+                xs[cnt] = x; ys[cnt] = y
+                px = x; py = y
+                cnt += 1u64
+            },
+            .Cubic { x1, y1, x2, y2, x, y } => {
+                let e1x = std.f64.abs(x1 - px); let e1y = std.f64.abs(y1 - py)
+                let e2x = std.f64.abs(x2 - x); let e2y = std.f64.abs(y2 - y)
+                let p1ok = e1x <= 1e-6 && e1y <= 1e-6
+                let p1end = std.f64.abs(x1 - x) <= 1e-6 && std.f64.abs(y1 - y) <= 1e-6
+                let p2ok = e2x <= 1e-6 && e2y <= 1e-6
+                let p2start = std.f64.abs(x2 - px) <= 1e-6 && std.f64.abs(y2 - py) <= 1e-6
+                if !((p1ok && p2ok) || (p1end && p2start) || (p1ok && p2start) || (p1end && p2ok)) { return .None }
+                xs[cnt] = x; ys[cnt] = y
+                px = x; py = y
+                cnt += 1u64
+            }
+        }
+    }
+    let m = if cnt > 1u64 && xs[cnt - 1u64] == xs[0] && ys[cnt - 1u64] == ys[0] { cnt - 1u64 } else { cnt }
+    if m < 3u64 { return .None }
+    let minx = xs[0]; let maxx = xs[0]; let miny = ys[0]; let maxy = ys[0]
+    for i in 1..m {
+        if xs[i] < minx { minx = xs[i] }
+        if xs[i] > maxx { maxx = xs[i] }
+        if ys[i] < miny { miny = ys[i] }
+        if ys[i] > maxy { maxy = ys[i] }
+    }
+    if maxx <= minx || maxy <= miny { return .None }
+    let tol = 1e-6 * (1.0 + max_f64(maxx - minx, maxy - miny))
+    for i in 0..m {
+        let onx = std.f64.abs(xs[i] - minx) <= tol || std.f64.abs(xs[i] - maxx) <= tol
+        let ony = std.f64.abs(ys[i] - miny) <= tol || std.f64.abs(ys[i] - maxy) <= tol
+        if !onx && !ony { return .None }
+    }
+    // signed area must equal the bounding box area
+    let area: f64 = 0.0
+    for i in 0..m {
+        let j = if i + 1u64 == m { 0u64 } else { i + 1u64 }
+        area += xs[i] * ys[j] - xs[j] * ys[i]
+    }
+    let barea = (maxx - minx) * (maxy - miny)
+    if std.f64.abs(std.f64.abs(area) * 0.5 - barea) > 1e-5 * (1.0 + barea) { return .None }
+    // check that ctm is a similarity transform (uniform scale + rotation/reflection)
+    let sx = std.f64.hypot(ctm.a, ctm.b)
+    let sy = std.f64.hypot(ctm.c, ctm.d)
+    if std.f64.abs(sx - sy) > 1e-4 * (1.0 + sx) { return .None }
+    if std.f64.abs(ctm.a * ctm.c + ctm.b * ctm.d) > 1e-4 * (1.0 + sx * sy) { return .None }
+    .Some((minx, miny, maxx, maxy))
+}
+
+fn paint_quad_span(mut c: Canvas, x0: f64, y0: f64, x1: f64, y1: f64,
+    x2: f64, y2: f64, x3: f64, y3: f64,
+    color: Color, alpha: f64, blend: u8, mask: [u8]) {
+    let miny = min_f64(min_f64(y0, y1), min_f64(y2, y3))
+    let maxy = max_f64(max_f64(y0, y1), max_f64(y2, y3))
+    let minxq = min_f64(min_f64(x0, x1), min_f64(x2, x3))
+    let maxxq = max_f64(max_f64(x0, x1), max_f64(x2, x3))
+    if maxy <= 0.0 || miny >= c.h.to_f64() || maxxq <= 0.0 || minxq >= c.w.to_f64() { return }
+    let py0 = max_f64(0.0, std.f64.floor(miny)).to_i64()
+    let py1 = min_f64(c.h.to_f64(), std.f64.ceil(maxy)).to_i64()
+    let py = py0
+    while py < py1 {
+        let y = py.to_f64() + 0.5
+        let xmin = 1.0e300
+        let xmax = -1.0e300
+        let hits: u64 = 0u64
+        // edge 0-1
+        if (y0 <= y && y1 > y) || (y1 <= y && y0 > y) {
+            let t = (y - y0) / (y1 - y0)
+            let x = x0 + (x1 - x0) * t
+            if x < xmin { xmin = x }
+            if x > xmax { xmax = x }
+            hits += 1u64
+        }
+        if (y1 <= y && y2 > y) || (y2 <= y && y1 > y) {
+            let t = (y - y1) / (y2 - y1)
+            let x = x1 + (x2 - x1) * t
+            if x < xmin { xmin = x }
+            if x > xmax { xmax = x }
+            hits += 1u64
+        }
+        if (y2 <= y && y3 > y) || (y3 <= y && y2 > y) {
+            let t = (y - y2) / (y3 - y2)
+            let x = x2 + (x3 - x2) * t
+            if x < xmin { xmin = x }
+            if x > xmax { xmax = x }
+            hits += 1u64
+        }
+        if (y3 <= y && y0 > y) || (y0 <= y && y3 > y) {
+            let t = (y - y3) / (y0 - y3)
+            let x = x3 + (x0 - x3) * t
+            if x < xmin { xmin = x }
+            if x > xmax { xmax = x }
+            hits += 1u64
+        }
+        if hits >= 2u64 && xmax > xmin {
+            let xa = max_f64(xmin, 0.0)
+            let xb = min_f64(xmax, c.w.to_f64())
+            if xb > xa {
+                let pa = std.f64.floor(xa).to_i64()
+                let pb = std.f64.ceil(xb).to_i64() - 1i64
+                let px = pa
+                while px <= pb {
+                    let pxf = px.to_f64()
+                    let lo = max_f64(xa, pxf)
+                    let hi = min_f64(xb, pxf + 1.0)
+                    if hi > lo {
+                        let cov = (hi - lo) * alpha
+                        if cov > 0.0 {
+                            composite_pixel(mut c, px.to_u64(), py.to_u64(), color, cov, blend, mask)
+                        }
+                    }
+                    px += 1i64
+                }
+            }
+        }
+        py += 1i64
+    }
+}
+
 fn fast_stroke_axis_rects(mut c: Canvas, path: Path, ctm: Matrix, color: Color, alpha: f64, blend: u8, line_width: f64, mask: [u8]) -> bool {
     if path.subs.len() == 0u64 { return false }
     if alpha < 0.999 || blend != 0u8 || mask.len() != 0u64 || c.knockout { return false }
-    let hw = std.f64.abs(line_width * ctm.scale_factor()) * 0.5
-    if hw <= 0.0 || hw > 1.0 { return false }
-    // validate every subpath is an axis-aligned rectangle in device space and thick enough
+    let hw_dev = std.f64.abs(line_width * ctm.scale_factor()) * 0.5
+    if hw_dev <= 0.0 || hw_dev > 4.0 { return false }
+    // validate every subpath is an axis-aligned rectangle in user space (possibly rotated in device)
+    // and the whole path shares one rectangle-like form.
     for sub in path.subs {
-        if sub.segs.len() != 4u64 { return false }
-        let p0 = ctm.apply(sub.sx, sub.sy)
-        let p1 = match sub.segs[0] { .Line { x, y } => ctm.apply(x, y), _ => return false }
-        let p2 = match sub.segs[1] { .Line { x, y } => ctm.apply(x, y), _ => return false }
-        let p3 = match sub.segs[2] { .Line { x, y } => ctm.apply(x, y), _ => return false }
-        let p4 = match sub.segs[3] { .Line { x, y } => ctm.apply(x, y), _ => return false }
-        if std.f64.abs(p4.0 - p0.0) > 1e-6 || std.f64.abs(p4.1 - p0.1) > 1e-6 { return false }
-        if std.f64.abs(p1.0 - p0.0) > 1e-7 && std.f64.abs(p1.1 - p0.1) > 1e-7 { return false }
-        if std.f64.abs(p2.0 - p1.0) > 1e-7 && std.f64.abs(p2.1 - p1.1) > 1e-7 { return false }
-        if std.f64.abs(p3.0 - p2.0) > 1e-7 && std.f64.abs(p3.1 - p2.1) > 1e-7 { return false }
-        if std.f64.abs(p0.0 - p3.0) > 1e-7 && std.f64.abs(p0.1 - p3.1) > 1e-7 { return false }
-        let mnx = min_f64(min_f64(p0.0, p1.0), min_f64(p2.0, p3.0))
-        let mxx = max_f64(max_f64(p0.0, p1.0), max_f64(p2.0, p3.0))
-        let mny = min_f64(min_f64(p0.1, p1.1), min_f64(p2.1, p3.1))
-        let mxy = max_f64(max_f64(p0.1, p1.1), max_f64(p2.1, p3.1))
-        if mxx - mnx <= 2.0 * hw || mxy - mny <= 2.0 * hw { return false }
-        let ar2 = (p0.0 * p1.1 - p1.0 * p0.1) + (p1.0 * p2.1 - p2.0 * p1.1)
-            + (p2.0 * p3.1 - p3.0 * p2.1) + (p3.0 * p0.1 - p0.0 * p3.1)
-        let area = std.f64.abs(ar2) * 0.5
-        let barea = (mxx - mnx) * (mxy - mny)
-        if area <= 0.0 || std.f64.abs(area - barea) > 1e-6 * (1.0 + barea) { return false }
+        if rect_sub_bounds(sub, ctm) is .None { return false }
     }
+    let half = std.f64.abs(line_width) * 0.5
     for sub in path.subs {
-        let p0 = ctm.apply(sub.sx, sub.sy)
-        let p1 = match sub.segs[0] { .Line { x, y } => ctm.apply(x, y), _ => return false }
-        let p2 = match sub.segs[1] { .Line { x, y } => ctm.apply(x, y), _ => return false }
-        let p3 = match sub.segs[2] { .Line { x, y } => ctm.apply(x, y), _ => return false }
-        let mnx = min_f64(min_f64(p0.0, p1.0), min_f64(p2.0, p3.0)) - hw
-        let mxx = max_f64(max_f64(p0.0, p1.0), max_f64(p2.0, p3.0)) + hw
-        let mny = min_f64(min_f64(p0.1, p1.1), min_f64(p2.1, p3.1)) - hw
-        let mxy = max_f64(max_f64(p0.1, p1.1), max_f64(p2.1, p3.1)) + hw
-        // four non-overlapping border strips (square corners)
-        paint_axis_rect_dev(mut c, mnx, mny, mxx, mny + 2.0 * hw, color, alpha, blend, mask)
-        paint_axis_rect_dev(mut c, mnx, mxy - 2.0 * hw, mxx, mxy, color, alpha, blend, mask)
-        paint_axis_rect_dev(mut c, mnx, mny + 2.0 * hw, mnx + 2.0 * hw, mxy - 2.0 * hw, color, alpha, blend, mask)
-        paint_axis_rect_dev(mut c, mxx - 2.0 * hw, mny + 2.0 * hw, mxx, mxy - 2.0 * hw, color, alpha, blend, mask)
+        let .Some((x0, y0, x1, y1)) = rect_sub_bounds(sub, ctm) else { return false }
+        let xa = x0 - half; let ya = y0 - half
+        let xb = x1 + half; let yb = y1 + half
+        let midx0 = x0 + half; let midx1 = x1 - half
+        let midy0 = y0 + half; let midy1 = y1 - half
+        // top, bottom, left, right strips (square corners)
+        let (tx0, ty0) = ctm.apply(xa, y0 - half)
+        let (tx1, ty1) = ctm.apply(xb, y0 - half)
+        let (tx2, ty2) = ctm.apply(xb, y0 + half)
+        let (tx3, ty3) = ctm.apply(xa, y0 + half)
+        paint_quad_span(mut c, tx0, ty0, tx1, ty1, tx2, ty2, tx3, ty3, color, alpha, blend, mask)
+        let (bx0, by0) = ctm.apply(xa, y1 - half)
+        let (bx1, by1) = ctm.apply(xb, y1 - half)
+        let (bx2, by2) = ctm.apply(xb, y1 + half)
+        let (bx3, by3) = ctm.apply(xa, y1 + half)
+        paint_quad_span(mut c, bx0, by0, bx1, by1, bx2, by2, bx3, by3, color, alpha, blend, mask)
+        if midy1 > midy0 {
+            let (lx0, ly0) = ctm.apply(x0 - half, midy0)
+            let (lx1, ly1) = ctm.apply(x0 + half, midy0)
+            let (lx2, ly2) = ctm.apply(x0 + half, midy1)
+            let (lx3, ly3) = ctm.apply(x0 - half, midy1)
+            paint_quad_span(mut c, lx0, ly0, lx1, ly1, lx2, ly2, lx3, ly3, color, alpha, blend, mask)
+            let (rx0, ry0) = ctm.apply(x1 - half, midy0)
+            let (rx1, ry1) = ctm.apply(x1 + half, midy0)
+            let (rx2, ry2) = ctm.apply(x1 + half, midy1)
+            let (rx3, ry3) = ctm.apply(x1 - half, midy1)
+            paint_quad_span(mut c, rx0, ry0, rx1, ry1, rx2, ry2, rx3, ry3, color, alpha, blend, mask)
+        }
+        let _ = midx0; let _ = midx1
     }
     true
 }
@@ -1560,6 +1720,249 @@ fn fast_tiny_stroke(mut c: Canvas, path: Path, ctm: Matrix, color: Color, alpha:
     true
 }
 
+@derive(Copy)
+struct WitnessPoly {
+    n: u64,
+    pts: [f64; 16],
+}
+
+struct NeedleChunk {
+    area: Vec<f32>,
+    witness: Vec<WitnessPoly>,
+    ok: bool,
+}
+
+fn ovillo_tri_vals(pts: [Pt; 3]) -> (f64, [Pt; 3], u8) {
+    let a = pts[0]; let b = pts[1]; let c = pts[2]
+    let area = std.f64.abs((b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y)) * 0.5
+    let l01 = std.f64.hypot(b.x - a.x, b.y - a.y)
+    let l12 = std.f64.hypot(c.x - b.x, c.y - b.y)
+    let l20 = std.f64.hypot(a.x - c.x, a.y - c.y)
+    if l01 <= l12 && l01 <= l20 { return (area, [a, b, c], 0u8) }
+    if l12 <= l20 { return (area, [b, c, a], 1u8) }
+    (area, [c, a, b], 2u8)
+}
+
+fn ovillo_add_needle(mut area: [f32], w: u64, h: u64, p0: Pt, p1: Pt, p2: Pt, tri_area: f64, base_i: u8) {
+    // base candidates: side opposite apex; for base_i we passed reordered points:
+    // [base0, base1, apex] in some order. base_i==0 => shortest side a-b, apex c.
+    let bx: f64 = 0.0; let by: f64 = 0.0; let ax: f64 = 0.0; let ay: f64 = 0.0
+    if base_i == 0u8 {
+        bx = (p0.x + p1.x) * 0.5; by = (p0.y + p1.y) * 0.5; ax = p2.x; ay = p2.y
+    } else if base_i == 1u8 {
+        bx = (p1.x + p2.x) * 0.5; by = (p1.y + p2.y) * 0.5; ax = p0.x; ay = p0.y
+    } else {
+        bx = (p2.x + p0.x) * 0.5; by = (p2.y + p0.y) * 0.5; ax = p1.x; ay = p1.y
+    }
+    let dx = ax - bx; let dy = ay - by
+    let adx = std.f64.abs(dx); let ady = std.f64.abs(dy)
+    let steps_f = max_f64(adx, ady)
+    if steps_f < 1e-9 || tri_area <= 0.0 { return }
+    let steps = std.num.min<u64>(std.f64.ceil(steps_f).to_u64(), 10000u64)
+    if steps == 0u64 { return }
+    let weight = (tri_area / steps.to_f64()).to_f32()
+    if ady >= adx {
+        let y0 = min_f64(ay, by); let y1 = max_f64(ay, by)
+        let slope = if std.f64.abs(dy) > 1e-12 { dx / dy } else { 0.0 }
+        let r0 = max_f64(0.0, std.f64.floor(y0))
+        let r1 = min_f64(h.to_f64(), std.f64.ceil(y1))
+        let py = r0.to_i64()
+        let end = r1.to_i64()
+        while py < end {
+            let yf = py.to_f64() + 0.5
+            if yf >= y0 && yf <= y1 {
+                let xf = ax + (yf - ay) * slope
+                let pxf = std.f64.floor(xf)
+                let frac = (xf - pxf).to_f32()
+                let ix = pxf.to_i64()
+                if ix >= 0i64 && ix.to_u64() < w {
+                    let pi = py.to_u64() * w + ix.to_u64()
+                    area[pi] += weight * (1.0f32 - frac)
+                }
+                if ix + 1i64 >= 0i64 && (ix + 1i64).to_u64() < w {
+                    let pi = py.to_u64() * w + (ix + 1i64).to_u64()
+                    area[pi] += weight * frac
+                }
+            }
+            py += 1i64
+        }
+    } else {
+        let x0 = min_f64(ax, bx); let x1 = max_f64(ax, bx)
+        let slope = if std.f64.abs(dx) > 1e-12 { dy / dx } else { 0.0 }
+        let c0 = max_f64(0.0, std.f64.floor(x0))
+        let c1 = min_f64(w.to_f64(), std.f64.ceil(x1))
+        let px = c0.to_i64()
+        let end = c1.to_i64()
+        while px < end {
+            let xf = px.to_f64() + 0.5
+            if xf >= x0 && xf <= x1 {
+                let yf = ay + (xf - ax) * slope
+                let pyf = std.f64.floor(yf)
+                let frac = (yf - pyf).to_f32()
+                let iy = pyf.to_i64()
+                if iy >= 0i64 && iy.to_u64() < h {
+                    let pi = iy.to_u64() * w + px.to_u64()
+                    area[pi] += weight * (1.0f32 - frac)
+                }
+                if iy + 1i64 >= 0i64 && (iy + 1i64).to_u64() < h {
+                    let pi = (iy + 1i64).to_u64() * w + px.to_u64()
+                    area[pi] += weight * frac
+                }
+            }
+            px += 1i64
+        }
+    }
+}
+
+fn ovillo_process_sub(sub: SubPath, ctm: Matrix, w: u64, h: u64, mut area: Vec<f32>, mut witness: Vec<WitnessPoly>) -> bool {
+    let ns = sub.segs.len()
+    if ns < 3u64 { return true }
+    // Fast validation of line/straight-cubic segments and collect device points.
+    let pts: Vec<Pt> = Vec.with_capacity(ns + 1u64)
+    let (sx, sy) = ctm.apply(sub.sx, sub.sy)
+    pts.push(Pt { x: sx, y: sy })
+    let px = sx; let py = sy
+    for i in 0..ns {
+        let (ex, ey) = match sub.segs[i] {
+            .Line { x, y } => ctm.apply(x, y),
+            .Cubic { x1, y1, x2, y2, x, y } => {
+                let (c1x, c1y) = ctm.apply(x1, y1)
+                let (c2x, c2y) = ctm.apply(x2, y2)
+                let (qx, qy) = ctm.apply(x, y)
+                let ok1 = (std.f64.abs(c1x - px) <= 1e-6 && std.f64.abs(c1y - py) <= 1e-6) || (std.f64.abs(c1x - qx) <= 1e-6 && std.f64.abs(c1y - qy) <= 1e-6)
+                let ok2 = (std.f64.abs(c2x - px) <= 1e-6 && std.f64.abs(c2y - py) <= 1e-6) || (std.f64.abs(c2x - qx) <= 1e-6 && std.f64.abs(c2y - qy) <= 1e-6)
+                if !ok1 || !ok2 { return false }
+                (qx, qy)
+            }
+        }
+        pts.push(Pt { x: ex, y: ey })
+        px = ex; py = ey
+    }
+    let ne = pts.len() - 1u64
+    let i: u64 = 0u64
+    while i < ne {
+        // Detect closed triangle/quad starting at edge i.
+        let is_tri = false
+        let is_quad = false
+        if i + 3u64 <= ne {
+            let a = pts[i]; let c = pts[i + 3u64]
+            if a.x == c.x && a.y == c.y { is_tri = true }
+        }
+        if !is_tri && i + 4u64 <= ne {
+            let a = pts[i]; let c = pts[i + 4u64]
+            if a.x == c.x && a.y == c.y { is_quad = true }
+        }
+        if is_tri {
+            let p0 = pts[i]; let p1 = pts[i + 1u64]; let p2 = pts[i + 2u64]
+            let (ta, reordered, bi) = ovillo_tri_vals([p0, p1, p2])
+            let _ = reordered
+            if ta > 0.0 {
+                let l01 = std.f64.hypot(p1.x - p0.x, p1.y - p0.y)
+                let l12 = std.f64.hypot(p2.x - p1.x, p2.y - p1.y)
+                let l20 = std.f64.hypot(p0.x - p2.x, p0.y - p2.y)
+                let min_side = min_f64(l01, min_f64(l12, l20))
+                if min_side < 0.03 {
+                    ovillo_add_needle(mut area, w, h, p0, p1, p2, ta, bi)
+                } else {
+                    let wp = WitnessPoly { n: 3u64, pts: [0.0; 16] }
+                    wp.pts[0] = p0.x; wp.pts[1] = p0.y
+                    wp.pts[2] = p1.x; wp.pts[3] = p1.y
+                    wp.pts[4] = p2.x; wp.pts[5] = p2.y
+                    witness.push(wp)
+                }
+            }
+            i += 3u64
+            continue
+        }
+        if is_quad {
+            let p0 = pts[i]; let p1 = pts[i + 1u64]; let p2 = pts[i + 2u64]; let p3 = pts[i + 3u64]
+            let wp = WitnessPoly { n: 4u64, pts: [0.0; 16] }
+            wp.pts[0] = p0.x; wp.pts[1] = p0.y
+            wp.pts[2] = p1.x; wp.pts[3] = p1.y
+            wp.pts[4] = p2.x; wp.pts[5] = p2.y
+            wp.pts[6] = p3.x; wp.pts[7] = p3.y
+            witness.push(wp)
+            i += 4u64
+            continue
+        }
+        i += 1u64
+    }
+    true
+}
+
+fn try_fill_needle_path(mut c: Canvas, path: Path, ctm: Matrix, color: Color, alpha: f64, blend: u8, nonzero: bool, mask: [u8]) -> bool needs { std.tasks.Tasks } {
+    if path.subs.len() == 0u64 { return false }
+    let total_segs: u64 = 0u64
+    for sub in path.subs { total_segs += sub.segs.len() }
+    if total_segs < 200_000u64 { return false }
+    if alpha < 0.999999 || blend != 0u8 || mask.len() != 0u64 || c.knockout || !nonzero { return false }
+    let w = c.w; let h = c.h
+    let width = std.tasks.Tasks.width()
+    let nworkers = if width > 1u64 { std.num.min<u64>(width, path.subs.len()) } else { 1u64 }
+    let ids: Vec<u64> = Vec.with_capacity(nworkers)
+    for i in 0..nworkers { ids.push(i) }
+    let nsubs = path.subs.len()
+    let per = (nsubs + nworkers - 1u64) / nworkers
+    let results: Vec<NeedleChunk> = std.tasks.par_map(ids.view_of(), { (wid: u64) -> NeedleChunk => {
+        let area: Vec<f32> = Vec.filled(w * h, 0.0f32)
+        let witness: Vec<WitnessPoly> = Vec.with_capacity(64)
+        let s0 = wid * per
+        let s1 = std.num.min<u64>(nsubs, s0 + per)
+        let ok = true
+        if s0 < s1 {
+            for si in s0..s1 {
+                if !ovillo_process_sub(path.subs[si], ctm, w, h, mut area, mut witness) {
+                    ok = false
+                    break
+                }
+            }
+        }
+        NeedleChunk { area: area, witness: witness, ok: ok }
+    } })
+    for r in results {
+        if !r.ok { return false }
+    }
+    let acc: Vec<f32> = Vec.filled(w * h, 0.0f32)
+    let witnesses: Vec<WitnessPoly> = Vec.with_capacity(4096)
+    for r in results {
+        let ar = r.area.view_of()
+        for i in 0..(w * h) { acc[i] += ar[i] }
+        for wi in r.witness { witnesses.push(wi) }
+    }
+    // Apply 1 - exp(-area) model.
+    let row: u64 = 0u64
+    while row < h {
+        let col: u64 = 0u64
+        while col < w {
+            let pi = row * w + col
+            let av = acc[pi].to_f64()
+            if av > 0.0 {
+                let cov = 1.0 - std.f64.exp(-av)
+                composite_pixel(mut c, col, row, color, cov * alpha, blend, mask)
+            }
+            col += 1u64
+        }
+        row += 1u64
+    }
+    // Render witness polygons exactly.
+    if witnesses.len() > 0u64 {
+        let wp = Path.new()
+        for i in 0..witnesses.len() {
+            let p = witnesses[i]
+            let inv = ctm.inverse()
+            let (sx, sy) = inv.apply(p.pts[0], p.pts[1])
+            wp.move_to(sx, sy)
+            for k in 1..p.n {
+                let (lx, ly) = inv.apply(p.pts[2u64 * k], p.pts[2u64 * k + 1u64])
+                wp.line_to(lx, ly)
+            }
+            wp.close()
+        }
+        fill_path(mut c, wp, ctm, color, alpha, blend, nonzero, mask)
+    }
+    true
+}
+
 pub fn fill_path(
     mut c: Canvas,
     path: Path,
@@ -1571,6 +1974,7 @@ pub fn fill_path(
     mask: [u8]
 ) needs { std.tasks.Tasks } {
     if c.clip_active.len() == 0u64 { return }
+    if try_fill_needle_path(mut c, path, ctm, color, alpha, blend, nonzero, mask) { return }
     if fast_fill_axis_rect(mut c, path, ctm, color, alpha, blend, mask) { return }
     if fast_fill_small_poly(mut c, path, ctm, color, alpha, blend, nonzero, mask) { return }
     let edges = fill_edges(path, ctm)
@@ -1582,6 +1986,24 @@ pub fn fill_path_edges(mut c: Canvas, edges: [Edge], color: Color, alpha: f64, b
     if c.clip_active.len() == 0u64 { return }
     let cov = raster_edges_lim(edges, c.w, c.h, nonzero, c.clip_x0, c.clip_y0, c.clip_x1, c.clip_y1)
     composite_solid(mut c, cov, color, alpha, blend, mask)
+}
+
+fn fast_stroke_single_line(mut c: Canvas, path: Path, ctm: Matrix, color: Color, alpha: f64, blend: u8, line_width: f64, cap: u8, mask: [u8]) -> bool {
+    if cap != 0u8 || path.subs.len() != 1u64 || mask.len() != 0u64 || c.knockout { return false }
+    let sub = path.subs[0]
+    if sub.segs.len() != 1u64 { return false }
+    let (x1, y1) = match sub.segs[0] { .Line { x, y } => (x, y), _ => return false }
+    let (sx, sy) = ctm.apply(sub.sx, sub.sy)
+    let (ex, ey) = ctm.apply(x1, y1)
+    let dx = ex - sx; let dy = ey - sy
+    let len = std.f64.hypot(dx, dy)
+    if len <= 1e-9 { return true }
+    let hw = std.f64.abs(line_width * ctm.scale_factor()) * 0.5
+    if hw <= 0.0 { return true }
+    let nx = -dy / len * hw
+    let ny = dx / len * hw
+    paint_quad_span(mut c, sx + nx, sy + ny, ex + nx, ey + ny, ex - nx, ey - ny, sx - nx, sy - ny, color, alpha, blend, mask)
+    true
 }
 
 pub fn stroke_path(
@@ -1606,6 +2028,7 @@ pub fn stroke_path(
     let dash_use: [f64] = if eff.0 { [] } else { dash }
     if dash_use.len() == 0u64 {
         if fast_tiny_stroke(mut c, path, ctm, color, use_alpha, blend, line_width, cap, mask) { return }
+        if fast_stroke_single_line(mut c, path, ctm, color, use_alpha, blend, line_width, cap, mask) { return }
         if fast_stroke_axis_rects(mut c, path, ctm, color, use_alpha, blend, line_width, mask) { return }
     }
     let hw_est = std.f64.abs(line_width * sc) * 0.5
@@ -1630,6 +2053,34 @@ pub fn clip_path(mut c: Canvas, path: Path, ctm: Matrix, nonzero: bool) needs { 
 pub fn composite_pixel(mut c: Canvas, px: u64, py: u64, color: Color, alpha: f64, blend: u8, mask: [u8]) {
     if px >= c.w || py >= c.h { return }
     let pi = py * c.w + px
+    if blend == 0u8 && !c.knockout && mask.len() == 0u64 {
+        let clb = c.clip[pi]
+        if clb == 0u8 { return }
+        let a = clamp01(alpha) * (clb.to_f64() / 255.0)
+        if a <= 0.0 { return }
+        let di = pi * 3u64
+        let da = c.a[pi]
+        if a >= 0.999999 && da == 255u8 {
+            c.rgb[di] = to_u8_sat(color.r * 255.0)
+            c.rgb[di + 1u64] = to_u8_sat(color.g * 255.0)
+            c.rgb[di + 2u64] = to_u8_sat(color.b * 255.0)
+            return
+        }
+        let daf = da.to_f64() / 255.0
+        let out_a = a + daf * (1.0 - a)
+        if out_a <= 0.0 { return }
+        if out_a < 0.999999 { c.opaque = false }
+        let inv = 1.0 / out_a
+        let sr = a * color.r * inv
+        let sg = a * color.g * inv
+        let sb = a * color.b * inv
+        let kb = daf * (1.0 - a) * inv
+        c.rgb[di] = to_u8_sat((sr + kb * c.rgb[di].to_f64() / 255.0) * 255.0)
+        c.rgb[di + 1u64] = to_u8_sat((sg + kb * c.rgb[di + 1u64].to_f64() / 255.0) * 255.0)
+        c.rgb[di + 2u64] = to_u8_sat((sb + kb * c.rgb[di + 2u64].to_f64() / 255.0) * 255.0)
+        c.a[pi] = to_u8_sat(out_a * 255.0)
+        return
+    }
     let cl = c.clip[pi].to_f64() / 255.0
     let has_mask = mask.len() == c.w * c.h
     let mm = if has_mask { mask[pi].to_f64() / 255.0 } else { 1.0 }
@@ -1870,7 +2321,7 @@ fn add_span_events(mut ev: Vec<Ev>, xa0: f64, xb0: f64, weight: f64, limx0: f64,
     }
 }
 
-fn detect_circle_path(path: Path, ctm: Matrix) -> Option<(f64, f64, f64)> {
+pub fn detect_circle_path(path: Path, ctm: Matrix) -> Option<(f64, f64, f64)> {
     if path.subs.len() != 1u64 { return .None }
     let sub = path.subs[0]
     if sub.segs.len() != 8u64 { return .None }
