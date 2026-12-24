@@ -1,0 +1,371 @@
+/// Page trees of hundreds of thousands of levels: every object stream is read once, in parallel, into a
+/// compact index of the tree, and the way down to a page is followed there. Anything out of the ordinary gives
+/// `.None`, and the ordinary walk takes over.
+namespace pdf
+
+/// Node of the page tree. Children are object numbers at first and places in the index after `link_nodes`.
+@derive(Copy)
+priv struct TreeNode {
+    priv kid0: u32,
+    priv kid1: u32,
+    priv count: u32,
+    /// NODE_* bits.
+    priv flags: u32,
+}
+
+priv const NODE_PAGE: u32 = 1u32
+priv const NODE_PAGES: u32 = 2u32
+/// Number of children (0 to 2), in two bits.
+priv const NODE_KIDS_AT: u32 = 2u32
+priv const NODE_MEDIABOX: u32 = 16u32
+priv const NODE_CROPBOX: u32 = 32u32
+priv const NODE_RESOURCES: u32 = 64u32
+priv const NODE_ROTATE: u32 = 128u32
+priv const NODE_INHERITED: u32 = 240u32
+/// The children, once linked, are pages or nodes with these bits.
+priv const NODE_KID0_PAGES: u32 = 256u32
+priv const NODE_KID1_PAGES: u32 = 512u32
+/// Something the index does not hold: the walk must not pass through here.
+priv const NODE_ODD: u32 = 1024u32
+
+/// Object streams the ordinary walk loads before the index is worth building.
+priv const INDEX_AFTER: u64 = 32u64
+/// Steps left in the ordinary walk that cost as much as the index.
+priv const INDEX_WORTH: u64 = 1024u64
+priv const INDEX_MAX_NODES: u64 = 33_554_432u64
+priv const INDEX_NONE: u32 = 0xffff_ffffu32
+
+/// Object stream: where its data is and which places of the index are its own.
+@derive(Copy)
+priv struct TreeStream { priv num: u32, priv at: u64, priv len: u64, priv n: u64, priv first: u64, priv base: u64 }
+
+priv struct TreeWork {
+    priv streams: Vec<TreeStream>,
+    priv nodes: Vec<TreeNode>,
+    priv scratch: std.compress.deflate.InflateScratch,
+    priv text: Vec<u8>,
+    priv ok: bool,
+}
+
+/// Reads the dictionary of the object stream at `at`: only the plainest kind is taken.
+priv fn tree_stream_at(data: [u8], num: u32, at: u64) -> Option<TreeStream> {
+    if at >= data.len() { return .None }
+    let lim = std.num.min<u64>(data.len(), at + 4096u64)
+    let (got, a) = f_parse_uint(data, f_skip_ws(data, at, lim), lim)
+    if got != num.to_u64() { return .None }
+    let (_, b) = f_parse_uint(data, f_skip_ws(data, a, lim), lim)
+    let p = f_skip_ws(data, b, lim)
+    if !f_starts_kw(data, p, lim, b"obj") { return .None }
+    p = f_skip_ws(data, p + 3u64, lim)
+    if p + 2u64 > lim || data[p] != '<' || data[p + 1u64] != '<' { return .None }
+    p += 2u64
+    let s = TreeStream { num: num, at: 0u64, len: INDEX_MAX_NODES * 64u64, n: INDEX_MAX_NODES, first: 0u64, base: 0u64 }
+    let seen = 0u32
+    while true {
+        p = f_skip_ws(data, p, lim)
+        if p + 1u64 >= lim { return .None }
+        if data[p] == '>' && data[p + 1u64] == '>' { p += 2u64; break }
+        if data[p] != '/' { return .None }
+        let ke = f_skip_token(data, p, lim)
+        let key: [u8] = data[p + 1u64..ke]
+        let v = f_skip_ws(data, ke, lim)
+        let .Some(ve) = f_skip_value(data, v, lim, 1u64) else { return .None }
+        let word: [u8] = data[v..ve]
+        if std.bytes.eq(key, b"Type") { if !std.bytes.eq(word, b"/ObjStm") { return .None }; seen |= 1u32 }
+        else if std.bytes.eq(key, b"Filter") { if !std.bytes.eq(word, b"/FlateDecode") { return .None }; seen |= 2u32 }
+        else if std.bytes.eq(key, b"DecodeParms") || std.bytes.eq(key, b"F") { return .None }
+        else if std.bytes.eq(key, b"N") || std.bytes.eq(key, b"First") || std.bytes.eq(key, b"Length") {
+            let (x, xe) = f_parse_uint(data, v, ve)
+            if xe != ve || xe == v { return .None }
+            if key.len() == 1u64 { s.n = x; seen |= 4u32 } else if key.len() == 5u64 { s.first = x; seen |= 8u32 } else { s.len = x; seen |= 16u32 }
+        }
+        p = ve
+    }
+    if seen != 31u32 { return .None }
+    p = f_skip_ws(data, p, lim)
+    if p + 8u64 > lim || !std.bytes.eq(data[p..p + 6u64], b"stream") { return .None }
+    p += 6u64
+    if data[p] == 13u8 { p += 1u64 }
+    if data[p] != 10u8 { return .None }
+    p += 1u64
+    if s.len > data.len() - p || s.n > MAX_OBJSTM_N { return .None }
+    s.at = p
+    .Some(s)
+}
+
+@inline(always)
+priv fn tree_key_is(src: [u8], at: u64, len: u64, word: [u8]) -> bool {
+    if len != word.len() { return false }
+    for i in 0..len { if src[at + i] != word[i] { return false } }
+    true
+}
+
+/// Summary of the object in [start, lim).
+priv fn read_tree_node(src: [u8], start: u64, lim: u64) -> TreeNode {
+    let node = TreeNode { kid0: 0u32, kid1: 0u32, count: 0u32, flags: 0u32 }
+    let odd = TreeNode { kid0: 0u32, kid1: 0u32, count: 0u32, flags: NODE_ODD }
+    let p = f_skip_ws(src, start, lim)
+    if p + 1u64 >= lim || src[p] != '<' || src[p + 1u64] != '<' { return odd }
+    p += 2u64
+    let kids = false
+    let count = false
+    while true {
+        p = f_skip_ws(src, p, lim)
+        if p + 1u64 >= lim { return odd }
+        if src[p] == '>' && src[p + 1u64] == '>' { break }
+        if src[p] != '/' { return odd }
+        let k = p + 1u64
+        let e = k
+        while e < lim && !f_is_delim(src[e]) { e += 1u64 }
+        let len = e - k
+        p = f_skip_ws(src, e, lim)
+        if p >= lim || len == 0u64 { return odd }
+        let c = src[k]
+        if c == 'T' && tree_key_is(src, k, len, b"Type") {
+            if src[p] != '/' || (node.flags & (NODE_PAGE | NODE_PAGES)) != 0u32 { return odd }
+            let t = p + 1u64
+            p = t
+            while p < lim && !f_is_delim(src[p]) { p += 1u64 }
+            if tree_key_is(src, t, p - t, b"Page") { node.flags |= NODE_PAGE }
+            else if tree_key_is(src, t, p - t, b"Pages") { node.flags |= NODE_PAGES }
+            else { return odd }
+            continue
+        }
+        if c == 'K' && tree_key_is(src, k, len, b"Kids") {
+            if src[p] != '[' || kids { return odd }
+            kids = true
+            p = f_skip_ws(src, p + 1u64, lim)
+            let n = 0u32
+            while p < lim && src[p] != ']' {
+                let (num, a) = f_parse_uint(src, p, lim)
+                let g = f_skip_ws(src, a, lim)
+                let (gen, b) = f_parse_uint(src, g, lim)
+                let r = f_skip_ws(src, b, lim)
+                if a == p || b == g || gen != 0u64 || num == 0u64 || num >= 0xffff_ffffu64 || n == 2u32 || r + 1u64 >= lim || src[r] != 'R' || !f_is_delim(src[r + 1u64]) { return odd }
+                if n == 0u32 { node.kid0 = num.to_u32() } else { node.kid1 = num.to_u32() }
+                n += 1u32
+                p = f_skip_ws(src, r + 1u64, lim)
+            }
+            if p >= lim { return odd }
+            p += 1u64
+            node.flags |= n << NODE_KIDS_AT
+            continue
+        }
+        if c == 'C' && tree_key_is(src, k, len, b"Count") {
+            let (x, a) = f_parse_uint(src, p, lim)
+            if a == p || count || x == 0u64 || x >= 0xffff_ffffu64 { return odd }
+            count = true
+            node.count = x.to_u32()
+            p = a
+            continue
+        }
+        if c == 'M' && tree_key_is(src, k, len, b"MediaBox") { node.flags |= NODE_MEDIABOX }
+        else if c == 'C' && tree_key_is(src, k, len, b"CropBox") { node.flags |= NODE_CROPBOX }
+        else if c == 'R' && tree_key_is(src, k, len, b"Resources") { node.flags |= NODE_RESOURCES }
+        else if c == 'R' && tree_key_is(src, k, len, b"Rotate") { node.flags |= NODE_ROTATE }
+        let .Some(ve) = f_skip_value(src, p, lim, 1u64) else { return odd }
+        p = ve
+    }
+    let kind = node.flags & (NODE_PAGE | NODE_PAGES)
+    if kind == NODE_PAGE { return node }
+    if kind != NODE_PAGES || !kids || !count { return odd }
+    node
+}
+
+/// Reads the streams of `w` into its nodes.
+priv fn read_tree_streams(data: [u8], xref: [XrefEntry], mut w: TreeWork) {
+    let at = 0u64
+    for i in 0..w.streams.len() {
+        let s = w.streams[i]
+        w.text.clear()
+        let opts = std.compress.deflate.Options { max_out: MAX_OBJSTM_SIZE, max_blocks: MAX_DEFLATE_BLOCKS, size_hint: std.num.min<u64>(s.len * 4u64, MAX_OBJSTM_SIZE) }
+        let _ = std.compress.deflate.inflate_zlib_with_scratch_into(data[s.at..s.at + s.len], opts, mut w.scratch, mut w.text) catch { _ => { w.ok = false; return } }
+        let lim = w.text.len()
+        if s.first > lim { w.ok = false; return }
+        let head = 0u64
+        let num = 0u64
+        let from = 0u64
+        for k in 0..s.n + 1u64 {
+            let next_num = 0u64
+            let next = lim
+            if k < s.n {
+                let a = f_skip_ws(w.text.view_of(), head, s.first)
+                let (x, b) = f_parse_uint(w.text.view_of(), a, s.first)
+                let c = f_skip_ws(w.text.view_of(), b, s.first)
+                let (y, d) = f_parse_uint(w.text.view_of(), c, s.first)
+                if a == b || c == d || y > lim - s.first { w.ok = false; return }
+                next_num = x
+                next = s.first + y
+                head = d
+            }
+            if k > 0u64 {
+                // Only what the cross-reference table sends here counts.
+                let own = num < xref.len() && xref[num].kind is .Compressed && xref[num].field2 == s.num.to_u64() && xref[num].field3.to_u64() == k - 1u64
+                w.nodes[at] = if own { read_tree_node(w.text.view_of(), from, if next >= from { next } else { lim }) }
+                    else { TreeNode { kid0: 0u32, kid1: 0u32, count: 0u32, flags: NODE_ODD } }
+                at += 1u64
+            }
+            num = next_num
+            from = next
+        }
+    }
+}
+
+/// Place in the index of object `num`, or INDEX_NONE.
+@inline(always)
+priv fn tree_place(xref: [XrefEntry], bases: [u32], num: u64) -> u32 {
+    if num >= xref.len() || !(xref[num].kind is .Compressed) || xref[num].field2 >= bases.len() { return INDEX_NONE }
+    let base = bases[xref[num].field2]
+    if base == INDEX_NONE { INDEX_NONE } else { base + xref[num].field3 }
+}
+
+/// Turns the children of the nodes in `part`, which are object numbers, into places, and notes their kind.
+priv fn link_nodes(xref: [XrefEntry], bases: [u32], flags: [u32], mut part: [TreeNode]) {
+    for i in 0..part.len() {
+        let n = (part[i].flags >> NODE_KIDS_AT) & 3u32
+        for k in 0u32..n {
+            let place = tree_place(xref, bases, (if k == 0u32 { part[i].kid0 } else { part[i].kid1 }).to_u64())
+            if place == INDEX_NONE || place.to_u64() >= flags.len() || (flags[place.to_u64()] & (NODE_PAGE | NODE_PAGES)) == 0u32 { part[i].flags |= NODE_ODD; break }
+            if k == 0u32 { part[i].kid0 = place } else { part[i].kid1 = place }
+            if (flags[place.to_u64()] & NODE_PAGES) != 0u32 { part[i].flags |= if k == 0u32 { NODE_KID0_PAGES } else { NODE_KID1_PAGES } }
+        }
+    }
+}
+
+/// The object streams of the document that hold compressed objects, in the order of their numbers.
+priv fn tree_streams(data: [u8], doc: Doc) -> Option<Vec<TreeStream>> {
+    let used: Vec<u8> = Vec.zeroed_u8(doc.xref.len())
+    for e in doc.xref { if e.kind is .Compressed && e.field2 < used.len() { used[e.field2] = 1u8 } }
+    let streams: Vec<TreeStream> = []
+    let base = 0u64
+    for num in 0..used.len() {
+        if used[num] == 0u8 { continue }
+        if !(doc.xref[num].kind is .InUse) { return .None }
+        let .Some(s) = tree_stream_at(data, num.to_u32(), doc.xref[num].field2) else { return .None }
+        s.base = base
+        base += s.n
+        if base > INDEX_MAX_NODES { return .None }
+        streams.push(s)
+    }
+    .Some(streams)
+}
+
+/// The page number `target` (from 0) under the node `pages_num`: its object number and the inheritable
+/// attributes of the nodes above it.
+priv fn page_by_index(data: [u8], mut doc: Doc, pages_num: u32, target: u64) -> Option<(u32, CInh)> needs { std.tasks.Tasks } fails { Error } {
+    if doc.enc_active || target >= 0xffff_ffffu64 { return .None }
+    let .Some(streams) = tree_streams(data, doc) else { return .None }
+    let bases: Vec<u32> = Vec.filled(doc.xref.len(), INDEX_NONE)
+    let work: Vec<TreeWork> = []
+    let share = std.num.max<u64>(streams.len() / (std.num.max<u64>(std.tasks.Tasks.width(), 1u64) * 4u64), 1u64)
+    let total = 0u64
+    let nums: Vec<u32> = []
+    for i in 0..streams.len() {
+        let s = streams[i]
+        bases[s.num.to_u64()] = s.base.to_u32()
+        total += s.n
+        if i % share == 0u64 { work.push(TreeWork { streams: [], nodes: [], scratch: std.compress.deflate.InflateScratch.new(), text: [], ok: true }) }
+        work[work.len() - 1u64].streams.push(s)
+    }
+    if total == 0u64 { return .None }
+    let xref: [XrefEntry] = doc.xref.view_of()
+    let bases_view: [u32] = bases.view_of()
+    read_tree_all(data, xref, mut work)
+    let flags: Vec<u32> = Vec.with_capacity(total)
+    for w in work {
+        if !w.ok { return .None }
+        for n in w.nodes { flags.push(n.flags) }
+    }
+    link_tree_all(xref, bases_view, flags.view_of(), mut work)
+    // The shares all hold a different number of nodes: find each one by its first place.
+    let nodes: Vec<TreeNode> = Vec.with_capacity(total)
+    for w in work { for n in w.nodes { nodes.push(n) } }
+    let start = tree_place(xref, bases_view, pages_num.to_u64())
+    if start == INDEX_NONE { return .None }
+    let .Some(found) = tree_descend(nodes.view_of(), start, target) else { return .None }
+    let (page, above) = found
+    let page_num = tree_number(doc, streams.view_of(), page)
+    // From the page up, until every attribute has been seen.
+    let wanted = NODE_INHERITED
+    let own: Vec<u32> = []
+    for i in 0..above.len() {
+        let f = nodes[above[above.len() - 1u64 - i].to_u64()].flags & NODE_INHERITED
+        if (f & wanted) == 0u32 { continue }
+        wanted &= f ^ NODE_INHERITED
+        own.push(above[above.len() - 1u64 - i])
+        if wanted == 0u32 { break }
+    }
+    let inh = CInh { mediabox: .None, cropbox: .None, resources: .None, rotate: .None }
+    for i in 0..own.len() {
+        let num = tree_number(doc, streams.view_of(), own[own.len() - 1u64 - i])
+        if num == 0u32 { return .None }
+        let entry = doc.xref[num.to_u64()]
+        let (s, e) = locate_objstm_slot(data, mut doc, clamp_u32_pages(entry.field2), entry.field3.to_u64(), num, 1u64)?
+        let .Some(node) = parse_cnode_fast(doc.objstm_pool.view_of(), s, e, true)? else { return .None }
+        inh = cm_merge_inh(node, inh)
+    }
+    if page_num == 0u32 { return .None }
+    .Some((page_num, inh))
+}
+
+priv fn read_tree_all(data: [u8], xref: [XrefEntry], mut work: Vec<TreeWork>) needs { std.tasks.Tasks } {
+    let live: [TreeWork] = work.slice_mut(0u64, work.len())
+    std.tasks.par_for_chunks_mut(mut live, 1u64, { (_: u64, mut one: [TreeWork]) -> () => {
+        let n = 0u64
+        for s in one[0].streams { n += s.n }
+        one[0].nodes = Vec.filled(n, TreeNode { kid0: 0u32, kid1: 0u32, count: 0u32, flags: NODE_ODD })
+        read_tree_streams(data, xref, mut one[0])
+    } })
+}
+
+priv fn link_tree_all(xref: [XrefEntry], bases: [u32], flags: [u32], mut work: Vec<TreeWork>) needs { std.tasks.Tasks } {
+    let live: [TreeWork] = work.slice_mut(0u64, work.len())
+    std.tasks.par_for_chunks_mut(mut live, 1u64, { (_: u64, mut one: [TreeWork]) -> () => {
+        let n = one[0].nodes.len()
+        let part: [TreeNode] = one[0].nodes.slice_mut(0u64, n)
+        link_nodes(xref, bases, flags, mut part)
+    } })
+}
+
+/// Object number of the node at `place`, or 0: the header of its stream has it.
+priv fn tree_number(doc: Doc, streams: [TreeStream], place: u32) -> u32 {
+    for s in streams {
+        if place.to_u64() < s.base || place.to_u64() >= s.base + s.n { continue }
+        for i in 0..doc.xref.len() {
+            let e = doc.xref[i]
+            if e.kind is .Compressed && e.field2 == s.num.to_u64() && e.field3.to_u64() == place.to_u64() - s.base { return i.to_u32() }
+        }
+    }
+    0u32
+}
+
+/// Goes down from `start` to the page `target`: its place, and those of the nodes above it that have
+/// something to inherit.
+priv fn tree_descend(nodes: [TreeNode], start: u32, target: u64) -> Option<(u32, Vec<u32>)> {
+    let above: Vec<u32> = []
+    let left = target.to_u32()
+    let at = start
+    if (nodes[at.to_u64()].flags & (NODE_PAGES | NODE_ODD)) != NODE_PAGES { return .None }
+    for _ in 0..nodes.len() {
+        let n = nodes[at.to_u64()]
+        if (n.flags & NODE_ODD) != 0u32 { return .None }
+        if (n.flags & NODE_INHERITED) != 0u32 { above.push(at) }
+        let kids = (n.flags >> NODE_KIDS_AT) & 3u32
+        let next = INDEX_NONE
+        for k in 0u32..kids {
+            let kid = if k == 0u32 { n.kid0 } else { n.kid1 }
+            let pages = (n.flags & if k == 0u32 { NODE_KID0_PAGES } else { NODE_KID1_PAGES }) != 0u32
+            if !pages {
+                if left == 0u32 { return .Some((kid, above)) }
+                left -= 1u32
+                continue
+            }
+            let count = nodes[kid.to_u64()].count
+            if left < count { next = kid; break }
+            left -= count
+        }
+        if next == INDEX_NONE { return .None }
+        at = next
+    }
+    .None
+}

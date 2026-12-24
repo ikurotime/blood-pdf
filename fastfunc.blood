@@ -205,9 +205,7 @@ pub struct FastMap {
     pub palette: Vec<Color>
 }
 
-fn classify_map_block(cond: [PsOp], body: [PsOp]) -> Option<(u8, f64)> {
-    if cond.len() == 0u64 || body.len() == 0u64 { return .None }
-    let probes: [[f64; 5]; 8] = [
+const MAP_PROBES: [[f64; 5]; 8] = [
         [0.0, 0.0, 0.0, 0.7, -0.4],
         [0.0, 0.0, 3.0, -0.9, 0.8],
         [0.0, 0.0, 1.0, 1.1, 0.2],
@@ -217,16 +215,31 @@ fn classify_map_block(cond: [PsOp], body: [PsOp]) -> Option<(u8, f64)> {
         [-1.2, 0.4, 9.0, -0.9, 0.8],
         [0.5, 0.7, 4.0, 2.5, 1.0]
     ]
+
+/// Whether the operators leave the stack alone and push `zx² + zy² < 4`.
+fn is_escape_test(cond: [PsOp]) -> bool {
+    if cond.len() == 0u64 { return false }
+    let st: [f64; 64] = [0.0; 64]
+    for p in 0..8u64 {
+        let base = MAP_PROBES[p]
+        let .Some(spc) = ps_exec_stack5(cond, base, mut st) else { return false }
+        if spc != 6u64 { return false }
+        for k in 0..5u64 {
+            if !near(st[k], base[k], 1e-12) { return false }
+        }
+        let want: bool = base[3] * base[3] + base[4] * base[4] < 4.0
+        if (st[5] != 0.0) != want { return false }
+    }
+    true
+}
+
+/// The kind and factor of a step of an iterated map, `cx cy n zx zy` to `cx cy n+1 zx' zy'`.
+fn classify_map_step(body: [PsOp]) -> Option<(u8, f64)> {
+    if body.len() == 0u64 { return .None }
+    let probes = MAP_PROBES
     let st: [f64; 64] = [0.0; 64]
     for p in 0..8u64 {
         let base = probes[p]
-        let .Some(spc) = ps_exec_stack5(cond, base, mut st) else { return .None }
-        if spc != 6u64 { return .None }
-        for k in 0..5u64 {
-            if !near(st[k], base[k], 1e-12) { return .None }
-        }
-        let want: bool = base[3] * base[3] + base[4] * base[4] < 4.0
-        if (st[5] != 0.0) != want { return .None }
         let .Some(spb) = ps_exec_stack5(body, base, mut st) else { return .None }
         if spb != 5u64 { return .None }
         if !near(st[0], base[0], 1e-12) || !near(st[1], base[1], 1e-12) { return .None }
@@ -381,6 +394,9 @@ pub fn try_fast_map(f: PdfFunc) -> Option<FastMap> {
     let trap_k = 0.0
     let trap_u = 0.0
     let trap_marks: Vec<bool> = Vec.with_capacity(16)
+    let tests: Map<u64, bool> = Map.new()
+    let steps: Map<u64, Option<(u8, f64)>> = Map.new()
+    let traps: Map<u64, Option<(f64, f64)>> = Map.new()
     while cur < ops.len() {
         let j = cur
         while j < ops.len() && ops[j].op != 15u8 && ops[j].op != 16u8 { j += 1u64 }
@@ -391,7 +407,21 @@ pub fn try_fast_map(f: PdfFunc) -> Option<FastMap> {
         if proc_idx >= f.prog.procs.len() { return .None }
         let cond = ops[cur..(j - 1u64)]
         let body = f.prog.procs[proc_idx].view_of()
-        match classify_map_block(cond, body) {
+        // The parser numbers the texts it has seen (`idx`), so each one is classified once.
+        let cond_key = if cond.len() > 0u64 && cond[0].op != 0u8 && cond[0].op != 200u8 { cond[0].idx * 4096u64 + cond.len() } else { 0u64 }
+        let escapes = if cond_key < 4096u64 { is_escape_test(cond) } else {
+            match tests.lookup(cond_key) {
+                .Some(v) => v,
+                .None => { let v = is_escape_test(cond); tests.insert(cond_key, v); v }
+            }
+        }
+        let step: Option<(u8, f64)> = if !escapes { .None } else {
+            match steps.lookup(proc_idx) {
+                .Some(v) => v,
+                .None => { let v = classify_map_step(body); steps.insert(proc_idx, v); v }
+            }
+        }
+        match step {
             .Some((kind, kk)) => {
                 if have_trap && trap_marks.len() > 0u64 && !trap_marks[trap_marks.len() - 1u64] { return .None }
                 if !have_map {
@@ -407,7 +437,13 @@ pub fn try_fast_map(f: PdfFunc) -> Option<FastMap> {
                 continue
             },
             .None => {
-                match classify_trap_block(cond, body) {
+                let trap_key = (cond_key << 24u32) + proc_idx
+                let known: Option<Option<(f64, f64)>> = if cond_key < 4096u64 { .None } else { traps.lookup(trap_key) }
+                let trap = match known {
+                    .Some(v) => v,
+                    .None => { let v = classify_trap_block(cond, body); if cond_key >= 4096u64 { traps.insert(trap_key, v) }; v }
+                }
+                match trap {
                     .Some((kk, uu)) => {
                         if !have_map || updates == 0u64 { return .None }
                         if trap_marks.len() == 0u64 || trap_marks[trap_marks.len() - 1u64] { return .None }
@@ -498,6 +534,8 @@ pub fn try_fast_map(f: PdfFunc) -> Option<FastMap> {
     })
 }
 
+// Forced: a call here makes the escape loops of `fast_map_eval` spill their registers (7% on firmamento).
+@inline(always)
 fn fast_sin_deg(x: f64) -> f64 {
     let q = std.f64.floor(x / 360.0 + 0.5)
     let r = x - q * 360.0
@@ -524,105 +562,310 @@ fn fast_trap_hit(zx: f64, zy: f64, tk: f64, tu: f64, lim: f64) -> bool {
     s1 * s2 > tu
 }
 
-fn fast_map_palette(fm: FastMap, n: u64, mut st: [f64; 64]) -> Color {
-    let _ = st
-    if n >= fm.iters { return Color.new(0.0, 0.0, 0.0) }
-    fm.palette[n]
+// ---------------------------------------------------------------- iterated quadratic maps
+
+/// Longest attracting cycle looked for.
+const MAP_MAX_PERIOD: u64 = 64u64
+/// Steps between two looks at the lanes.
+const MAP_BLOCK: u64 = 16u64
+
+/// One step of the map. The four kinds differ in where they take an absolute value.
+@inline(always)
+fn map_step(kind: u8, k: f64, x: f64, y: f64, cx: f64, cy: f64) -> (f64, f64) {
+    let q = x * x - y * y
+    if kind == 0u8 { (q + cx, 2.0 * x * y + cy) }
+    else if kind == 1u8 { (q + cx, std.f64.abs(k * x * y) + cy) }
+    else if kind == 2u8 { (std.f64.abs(q) + cx, k * x * y + cy) }
+    else { (q + cx, k * x * std.f64.abs(y) + cy) }
 }
 
-fn fast_map_eval(fm: FastMap, ux: f64, uy: f64, mut st: [f64; 64]) -> Color {
-    let zx: f64 = 0.0
-    let zy: f64 = 0.0
-    let n = 0u64
-    let i = 0u64
-    let done = false
+/// Tells how an orbit ends without running it to the end. `x, y` is its point after `age` steps.
+/// If it is falling into an attracting cycle, Newton's method on the cycle gives how far it still is, and that
+/// distance bounds every later point. When none of them can change the outcome of a test, the count is
+/// known: `iters`, or the step of the first trap it falls in. Returns the count, -1 if it converges but is
+/// not close enough to tell, or -2 if no cycle shows up within `max_period`.
+fn map_settle(fm: FastMap, x: f64, y: f64, cx: f64, cy: f64, age: u64, max_period: u64, mut ox: [f64; 130], mut oy: [f64; 130]) -> i64 {
+    ox[0] = x
+    oy[0] = y
     let kind = fm.map_kind
-    if kind == 0u8 {
-        while i < fm.iters && !done {
-            if zx * zx + zy * zy < 4.0 {
-                let nzx: f64 = zx * zx - zy * zy + ux
-                let nzy: f64 = 2.0 * zx * zy + uy
-                let fixed = nzx == zx && nzy == zy
-                zx = nzx
-                zy = nzy
-                n += 1u64
-                if fm.trap && i >= fm.trap_from {
-                    if fast_trap_hit(zx, zy, fm.trap_k, fm.trap_u, fm.trap_lim) { done = true }
-                }
-                if fixed && !done {
-                    if fm.trap && i < fm.trap_from {
-                        if fast_trap_hit(zx, zy, fm.trap_k, fm.trap_u, fm.trap_lim) { return fast_map_palette(fm, fm.trap_from + 1u64, mut st) }
-                    }
-                    return Color.new(0.0, 0.0, 0.0)
-                }
-            } else { done = true }
-            i += 1u64
-        }
-    } else if kind == 1u8 {
-        while i < fm.iters && !done {
-            if zx * zx + zy * zy < 4.0 {
-                let nzx: f64 = zx * zx - zy * zy + ux
-                let nzy: f64 = std.f64.abs(fm.map_k * zx * zy) + uy
-                let fixed = nzx == zx && nzy == zy
-                zx = nzx
-                zy = nzy
-                n += 1u64
-                if fm.trap && i >= fm.trap_from {
-                    if fast_trap_hit(zx, zy, fm.trap_k, fm.trap_u, fm.trap_lim) { done = true }
-                }
-                if fixed && !done {
-                    if fm.trap && i < fm.trap_from {
-                        if fast_trap_hit(zx, zy, fm.trap_k, fm.trap_u, fm.trap_lim) { return fast_map_palette(fm, fm.trap_from + 1u64, mut st) }
-                    }
-                    return Color.new(0.0, 0.0, 0.0)
-                }
-            } else { done = true }
-            i += 1u64
-        }
-    } else if kind == 2u8 {
-        while i < fm.iters && !done {
-            if zx * zx + zy * zy < 4.0 {
-                let nzx: f64 = std.f64.abs(zx * zx - zy * zy) + ux
-                let nzy: f64 = fm.map_k * zx * zy + uy
-                let fixed = nzx == zx && nzy == zy
-                zx = nzx
-                zy = nzy
-                n += 1u64
-                if fm.trap && i >= fm.trap_from {
-                    if fast_trap_hit(zx, zy, fm.trap_k, fm.trap_u, fm.trap_lim) { done = true }
-                }
-                if fixed && !done {
-                    if fm.trap && i < fm.trap_from {
-                        if fast_trap_hit(zx, zy, fm.trap_k, fm.trap_u, fm.trap_lim) { return fast_map_palette(fm, fm.trap_from + 1u64, mut st) }
-                    }
-                    return Color.new(0.0, 0.0, 0.0)
-                }
-            } else { done = true }
-            i += 1u64
-        }
-    } else {
-        while i < fm.iters && !done {
-            if zx * zx + zy * zy < 4.0 {
-                let nzx: f64 = zx * zx - zy * zy + ux
-                let nzy: f64 = fm.map_k * zx * std.f64.abs(zy) + uy
-                let fixed = nzx == zx && nzy == zy
-                zx = nzx
-                zy = nzy
-                n += 1u64
-                if fm.trap && i >= fm.trap_from {
-                    if fast_trap_hit(zx, zy, fm.trap_k, fm.trap_u, fm.trap_lim) { done = true }
-                }
-                if fixed && !done {
-                    if fm.trap && i < fm.trap_from {
-                        if fast_trap_hit(zx, zy, fm.trap_k, fm.trap_u, fm.trap_lim) { return fast_map_palette(fm, fm.trap_from + 1u64, mut st) }
-                    }
-                    return Color.new(0.0, 0.0, 0.0)
-                }
-            } else { done = true }
-            i += 1u64
+    let k = if kind == 0u8 { 2.0 } else { fm.map_k }
+    let first_trap = if fm.trap { fm.trap_from } else { fm.iters }
+    let p = 0u64
+    let t = 1u64
+    while t <= max_period {
+        let (nx, ny) = map_step(kind, k, ox[t - 1u64], oy[t - 1u64], cx, cy)
+        ox[t] = nx
+        oy[t] = ny
+        if !(nx * nx + ny * ny < 4.0) { return -2i64 }
+        let ex = nx - x
+        let ey = ny - y
+        if ex * ex + ey * ey < 1e-4 { p = t; break }
+        t += 1u64
+    }
+    if p == 0u64 { return -2i64 }
+    // Second turn, with the Jacobian of the whole turn.
+    let a = 1.0
+    let b = 0.0
+    let c = 0.0
+    let d = 1.0
+    for j in 0..p {
+        let px = ox[p + j]
+        let py = oy[p + j]
+        let (nx, ny) = map_step(kind, k, px, py, cx, cy)
+        if !(nx * nx + ny * ny < 4.0) { return -2i64 }
+        ox[p + j + 1u64] = nx
+        oy[p + j + 1u64] = ny
+        let (j0, j1, j2, j3) = map_jacobian(kind, k, px, py)
+        let na = j0 * a + j1 * c
+        let nb = j0 * b + j1 * d
+        let nc = j2 * a + j3 * c
+        let nd = j2 * b + j3 * d
+        a = na
+        b = nb
+        c = nc
+        d = nd
+    }
+    if fm.trap && age + 2u64 * p > first_trap {
+        for s in 1..=(2u64 * p) {
+            if age + s > first_trap && fast_trap_hit(ox[s], oy[s], fm.trap_k, fm.trap_u, fm.trap_lim) {
+                return (age + s).to_i64()
+            }
         }
     }
-    fast_map_palette(fm, n, mut st)
+    // Largest eigenvalue of the turn: below 1, the cycle attracts.
+    let tr = a + d
+    let det = a * d - b * c
+    let disc = tr * tr - 4.0 * det
+    let radius = if disc >= 0.0 { (std.f64.abs(tr) + std.f64.sqrt(disc)) * 0.5 } else { std.f64.sqrt(std.f64.abs(det)) }
+    if !(radius < 0.9995) { return -1i64 }
+    // Newton step from the start of the second turn to the cycle: (I - M) e = f(z) - z.
+    let gx = ox[2u64 * p] - ox[p]
+    let gy = oy[2u64 * p] - oy[p]
+    let m00 = 1.0 - a
+    let m11 = 1.0 - d
+    let dd = m00 * m11 - b * c
+    if !(std.f64.abs(dd) > 1e-9) { return -1i64 }
+    let ex = (m11 * gx + b * gy) / dd
+    let ey = (c * gx + m00 * gy) / dd
+    let lip = fm.trap_k * (std.f64.PI / 180.0) * 1.5
+    let hit: [bool; 64] = [false; 64]
+    let any_hit = false
+    let worst = 0.0
+    for j in 0..p {
+        let px = ox[p + j]
+        let py = oy[p + j]
+        let r = 4.0 * (std.f64.abs(ex) + std.f64.abs(ey)) + 1e-12
+        if r > worst { worst = r }
+        if !(std.f64.sqrt(px * px + py * py) + r < 1.999) { return -1i64 }
+        // The absolute values must not change side within reach.
+        let fold = if kind == 1u8 { std.f64.min(std.f64.abs(px), std.f64.abs(py)) }
+            else if kind == 2u8 { std.f64.abs(std.f64.abs(px) - std.f64.abs(py)) * 0.5 }
+            else if kind == 3u8 { std.f64.abs(py) } else { 1.0 }
+        if fold <= r { return -1i64 }
+        if fm.trap {
+            let g = fast_sin_deg(px * fm.trap_k) * fast_sin_deg(py * fm.trap_k)
+            if std.f64.abs(g - fm.trap_u) <= lip * r + 1e-9 { return -1i64 }
+            if g > fm.trap_u { hit[j] = true; any_hit = true }
+        }
+        let (j0, j1, j2, j3) = map_jacobian(kind, k, px, py)
+        let fx = j0 * ex + j1 * ey
+        ey = j2 * ex + j3 * ey
+        ex = fx
+    }
+    // The Jacobian was taken at the orbit, not at the cycle: it must hold over that distance too.
+    if !(radius + 40.0 * p.to_f64() * worst < 1.0) { return -1i64 }
+    if !any_hit { return fm.iters.to_i64() }
+    let s = 2u64 * p + 1u64
+    if age + s <= first_trap { s = first_trap - age + 1u64 }
+    for _ in 0..p {
+        if hit[s % p] {
+            return if age + s >= fm.iters { fm.iters.to_i64() } else { (age + s).to_i64() }
+        }
+        s += 1u64
+    }
+    fm.iters.to_i64()
+}
+
+@inline(always)
+fn map_jacobian(kind: u8, k: f64, x: f64, y: f64) -> (f64, f64, f64, f64) {
+    if kind == 1u8 {
+        let sg = if x * y < 0.0 { -k } else { k }
+        (2.0 * x, -2.0 * y, sg * y, sg * x)
+    } else if kind == 2u8 {
+        let sg = if x * x < y * y { -2.0 } else { 2.0 }
+        (sg * x, -sg * y, k * y, k * x)
+    } else if kind == 3u8 {
+        let ay = std.f64.abs(y)
+        (2.0 * x, -2.0 * y, k * ay, if y < 0.0 { -k * x } else { k * x })
+    } else { (2.0 * x, -2.0 * y, k * y, k * x) }
+}
+
+/// Runs one orbit to its end, one step at a time: the lanes that reach the traps, and the last steps.
+fn map_finish(fm: FastMap, x0: f64, y0: f64, cx: f64, cy: f64, age0: u64, mut ox: [f64; 130], mut oy: [f64; 130]) -> u64 {
+    let x = x0
+    let y = y0
+    let i = age0
+    let next_look = age0
+    let kind = fm.map_kind
+    let k = if kind == 0u8 { 2.0 } else { fm.map_k }
+    while i < fm.iters {
+        if i == next_look {
+            let n = map_settle(fm, x, y, cx, cy, i, MAP_MAX_PERIOD, mut ox, mut oy)
+            if n >= 0i64 { return n.to_u64() }
+            next_look = i + (if n == -1i64 { 48u64 } else { 64u64 + i / 2u64 })
+        }
+        if !(x * x + y * y < 4.0) { return i }
+        let (nx, ny) = map_step(kind, k, x, y, cx, cy)
+        x = nx
+        y = ny
+        i += 1u64
+        if fm.trap && i > fm.trap_from && fast_trap_hit(x, y, fm.trap_k, fm.trap_u, fm.trap_lim) { return i }
+    }
+    fm.iters
+}
+
+/// Runs eight orbits `MAP_BLOCK` steps. `n` counts the steps each one took before leaving the circle.
+@inline(always)
+fn map_block(kind: u8, k: f64, mut xs: [f64; 8], mut ys: [f64; 8], cxs: [f64; 8], cys: [f64; 8], mut ns: [f64; 8]) {
+    let x0 = std.simd.f64x4.load_slice(xs, 0u64)
+    let x1 = std.simd.f64x4.load_slice(xs, 4u64)
+    let y0 = std.simd.f64x4.load_slice(ys, 0u64)
+    let y1 = std.simd.f64x4.load_slice(ys, 4u64)
+    let c0 = std.simd.f64x4.load_slice(cxs, 0u64)
+    let c1 = std.simd.f64x4.load_slice(cxs, 4u64)
+    let d0 = std.simd.f64x4.load_slice(cys, 0u64)
+    let d1 = std.simd.f64x4.load_slice(cys, 4u64)
+    let four = std.simd.f64x4.splat(4.0)
+    let kv = std.simd.f64x4.splat(k)
+    let one = std.simd.f64x4.splat(1.0)
+    let zero = std.simd.f64x4.splat(0.0)
+    let n0 = zero
+    let n1 = zero
+    // `live` stays 1 while the orbit is inside; a lane that left may overflow, and NaN < 4 is false.
+    let live0 = one
+    let live1 = one
+    for _ in 0..MAP_BLOCK {
+        let xx0 = x0 * x0
+        let xx1 = x1 * x1
+        let yy0 = y0 * y0
+        let yy1 = y1 * y1
+        live0 = std.simd.f64x4.select(xx0 + yy0 < four, live0, zero)
+        live1 = std.simd.f64x4.select(xx1 + yy1 < four, live1, zero)
+        n0 = n0 + live0
+        n1 = n1 + live1
+        let q0 = xx0 - yy0
+        let q1 = xx1 - yy1
+        if kind == 3u8 {
+            y0 = x0 * std.simd.f64x4.abs(y0) * kv + d0
+            y1 = x1 * std.simd.f64x4.abs(y1) * kv + d1
+        } else if kind == 1u8 {
+            y0 = std.simd.f64x4.abs(x0 * y0 * kv) + d0
+            y1 = std.simd.f64x4.abs(x1 * y1 * kv) + d1
+        } else {
+            y0 = x0 * y0 * kv + d0
+            y1 = x1 * y1 * kv + d1
+        }
+        if kind == 2u8 {
+            x0 = std.simd.f64x4.abs(q0) + c0
+            x1 = std.simd.f64x4.abs(q1) + c1
+        } else {
+            x0 = q0 + c0
+            x1 = q1 + c1
+        }
+    }
+    std.simd.f64x4.store_slice(x0, mut xs, 0u64)
+    std.simd.f64x4.store_slice(x1, mut xs, 4u64)
+    std.simd.f64x4.store_slice(y0, mut ys, 0u64)
+    std.simd.f64x4.store_slice(y1, mut ys, 4u64)
+    std.simd.f64x4.store_slice(n0, mut ns, 0u64)
+    std.simd.f64x4.store_slice(n1, mut ns, 4u64)
+}
+
+/// Colours whole rows of `bw` pixels starting at row `first`. Eight orbits run at a time; as each one
+/// ends, the next pixel takes its place.
+fn fast_map_fill(fm: FastMap, inv: Matrix, inv_s: Matrix, x0: i64, first: i64, bw: u64, mut out: [f32]) {
+    let total = out.len() / 3u64
+    let kind = fm.map_kind
+    let k = if kind == 0u8 { 2.0 } else { fm.map_k }
+    let stop = if fm.trap { fm.trap_from } else { fm.iters }
+    let xs: [f64; 8] = [0.0; 8]
+    let ys: [f64; 8] = [0.0; 8]
+    let cxs: [f64; 8] = [0.0; 8]
+    let cys: [f64; 8] = [0.0; 8]
+    let ns: [f64; 8] = [0.0; 8]
+    let ages: [u64; 8] = [0u64; 8]
+    let looks: [u64; 8] = [0u64; 8]
+    let ox: [f64; 130] = [0.0; 130]
+    let oy: [f64; 130] = [0.0; 130]
+    // The pixel of each lane; `total` when it has none.
+    let pix: [u64; 8] = [total; 8]
+    let next = 0u64
+    let running = 0u64
+    for l in 0..8u64 {
+        if next < total {
+            let (ux, uy) = map_point(inv, inv_s, x0, first, bw, next)
+            cxs[l] = ux
+            cys[l] = uy
+            looks[l] = 2u64 * MAP_BLOCK
+            pix[l] = next
+            next += 1u64
+            running += 1u64
+        }
+    }
+    while running > 0u64 {
+        if kind == 3u8 { map_block(3u8, k, mut xs, mut ys, cxs, cys, mut ns) }
+        else if kind == 2u8 { map_block(2u8, k, mut xs, mut ys, cxs, cys, mut ns) }
+        else if kind == 1u8 { map_block(1u8, k, mut xs, mut ys, cxs, cys, mut ns) }
+        else { map_block(0u8, k, mut xs, mut ys, cxs, cys, mut ns) }
+        for l in 0..8u64 {
+            if pix[l] == total { continue }
+            let took = ns[l].to_u64()
+            let age = ages[l] + took
+            ages[l] = age
+            let count: i64 = -1i64
+            if took < MAP_BLOCK { count = age.to_i64() }
+            else if age + MAP_BLOCK > stop { count = map_finish(fm, xs[l], ys[l], cxs[l], cys[l], age, mut ox, mut oy).to_i64() }
+            else if age >= looks[l] {
+                count = map_settle(fm, xs[l], ys[l], cxs[l], cys[l], age, if age < 256u64 { 16u64 } else { MAP_MAX_PERIOD }, mut ox, mut oy)
+                looks[l] = age + (if count == -1i64 { MAP_BLOCK } else { MAP_BLOCK + age / 2u64 })
+            }
+            if count < 0i64 { continue }
+            let n = count.to_u64()
+            let di = pix[l] * 3u64
+            if n < fm.palette.len() {
+                let col = fm.palette[n]
+                out[di] = col.r.to_f32()
+                out[di + 1u64] = col.g.to_f32()
+                out[di + 2u64] = col.b.to_f32()
+            } else {
+                out[di] = 0.0f32
+                out[di + 1u64] = 0.0f32
+                out[di + 2u64] = 0.0f32
+            }
+            xs[l] = 0.0
+            ys[l] = 0.0
+            ages[l] = 0u64
+            if next < total {
+                let (ux, uy) = map_point(inv, inv_s, x0, first, bw, next)
+                cxs[l] = ux
+                cys[l] = uy
+                looks[l] = 2u64 * MAP_BLOCK
+                pix[l] = next
+                next += 1u64
+            } else {
+                pix[l] = total
+                running -= 1u64
+            }
+        }
+    }
+}
+
+@inline(always)
+fn map_point(inv: Matrix, inv_s: Matrix, x0: i64, first: i64, bw: u64, i: u64) -> (f64, f64) {
+    let px = (x0 + (i % bw).to_i64()).to_f64() + 0.5
+    let py = (first + (i / bw).to_i64()).to_f64() + 0.5
+    let (wx, wy) = inv.apply(px, py)
+    inv_s.apply(wx, wy)
 }
 
 fn fast_map_region_ok(sh: Shading, ctm: Matrix, r_x0: f64, r_y0: f64, r_x1: f64, r_y1: f64) -> bool {
@@ -666,99 +909,12 @@ pub fn fast_map_try_paint(mut c: Canvas, sh: Shading, ctm: Matrix, mask_cov: [f3
     if std.tasks.Tasks.width() > 1u64 && bh > 1u64 && chunk_len > 0u64 {
         let out_slice: [f32] = out.slice_mut(0u64, out.len())
         std.tasks.par_for_chunks_mut(mut out_slice, chunk_len, { (ci: u64, mut chunk: [f32]) -> () => {
-            let st: [f64; 64] = [0.0; 64]
-            let start_row = ci * rows_per
-            let nrows = chunk.len() / row_len
-            for lr in 0..nrows {
-                let gy = y0 + (start_row + lr).to_i64()
-                let py = gy.to_f64() + 0.5
-                let roff = lr * row_len
-                let col = 0u64
-                while col < bw {
-                    if !fm.trap && (fm.map_kind == 0u8 || fm.map_kind == 2u8) && bw - col >= 8u64 {
-                        let uxs: [f32; 8] = [0.0f32; 8]
-                        let uys: [f32; 8] = [0.0f32; 8]
-                        for lane in 0..8u64 {
-                            let px = (x0 + (col + lane).to_i64()).to_f64() + 0.5
-                            let (wx, wy) = inv.apply(px, py)
-                            let (ux, uy) = inv_s.apply(wx, wy)
-                            uxs[lane] = ux.to_f32(); uys[lane] = uy.to_f32()
-                        }
-                        fast_map_eval8(fm, std.simd.f32x8.from_array(uxs), std.simd.f32x8.from_array(uys), mut st, mut chunk, roff + col * 3u64)
-                        col += 8u64
-                        continue
-                    }
-                    if !fm.trap && (fm.map_kind == 0u8 || fm.map_kind == 2u8 || fm.map_kind == 3u8) && bw - col >= 4u64 {
-                        let uxs: [f64; 4] = [0.0; 4]
-                        let uys: [f64; 4] = [0.0; 4]
-                        for lane in 0..4u64 {
-                            let px = (x0 + (col + lane).to_i64()).to_f64() + 0.5
-                            let (wx, wy) = inv.apply(px, py)
-                            let (ux, uy) = inv_s.apply(wx, wy)
-                            uxs[lane] = ux; uys[lane] = uy
-                        }
-                        fast_map_eval4(fm, uxs, uys, mut st, mut chunk, roff + col * 3u64)
-                        col += 4u64
-                        continue
-                    }
-                    let gx = x0 + col.to_i64()
-                    let px = gx.to_f64() + 0.5
-                    let (wx, wy) = inv.apply(px, py)
-                    let (ux, uy) = inv_s.apply(wx, wy)
-                    let colv = fast_map_eval(fm, ux, uy, mut st)
-                    let di = roff + col * 3u64
-                    chunk[di] = colv.r.to_f32()
-                    chunk[di + 1u64] = colv.g.to_f32()
-                    chunk[di + 2u64] = colv.b.to_f32()
-                    col += 1u64
-                }
-            }
+            let first = y0 + (ci * rows_per).to_i64()
+            fast_map_fill(fm, inv, inv_s, x0, first, bw, mut chunk)
         } })
     } else {
-        let st: [f64; 64] = [0.0; 64]
-        let row: u64 = 0u64
-        while row < bh {
-            let py = (y0 + row.to_i64()).to_f64() + 0.5
-            let col: u64 = 0u64
-            while col < bw {
-                if !fm.trap && (fm.map_kind == 0u8 || fm.map_kind == 2u8) && bw - col >= 8u64 {
-                    let uxs: [f32; 8] = [0.0f32; 8]
-                    let uys: [f32; 8] = [0.0f32; 8]
-                    for lane in 0..8u64 {
-                        let px = (x0 + (col + lane).to_i64()).to_f64() + 0.5
-                        let (wx, wy) = inv.apply(px, py)
-                        let (ux, uy) = inv_s.apply(wx, wy)
-                        uxs[lane] = ux.to_f32(); uys[lane] = uy.to_f32()
-                    }
-                    fast_map_eval8(fm, std.simd.f32x8.from_array(uxs), std.simd.f32x8.from_array(uys), mut st, mut out, row * row_len + col * 3u64)
-                    col += 8u64
-                    continue
-                }
-                if !fm.trap && (fm.map_kind == 0u8 || fm.map_kind == 2u8 || fm.map_kind == 3u8) && bw - col >= 4u64 {
-                    let uxs: [f64; 4] = [0.0; 4]
-                    let uys: [f64; 4] = [0.0; 4]
-                    for lane in 0..4u64 {
-                        let px = (x0 + (col + lane).to_i64()).to_f64() + 0.5
-                        let (wx, wy) = inv.apply(px, py)
-                        let (ux, uy) = inv_s.apply(wx, wy)
-                        uxs[lane] = ux; uys[lane] = uy
-                    }
-                    fast_map_eval4(fm, uxs, uys, mut st, mut out, row * row_len + col * 3u64)
-                    col += 4u64
-                    continue
-                }
-                let px = (x0 + col.to_i64()).to_f64() + 0.5
-                let (wx, wy) = inv.apply(px, py)
-                let (ux, uy) = inv_s.apply(wx, wy)
-                let colv = fast_map_eval(fm, ux, uy, mut st)
-                let di = row * row_len + col * 3u64
-                out[di] = colv.r.to_f32()
-                out[di + 1u64] = colv.g.to_f32()
-                out[di + 2u64] = colv.b.to_f32()
-                col += 1u64
-            }
-            row += 1u64
-        }
+        let all: [f32] = out.slice_mut(0u64, out.len())
+        fast_map_fill(fm, inv, inv_s, x0, y0, bw, mut all)
     }
     // composite
     if use_cov {
@@ -804,26 +960,37 @@ pub fn fast_map_try_paint(mut c: Canvas, sh: Shading, ctm: Matrix, mask_cov: [f3
 
 @derive(Copy)
 pub struct EnigmaRound {
+    /// 1: linear, 2: xor, 4: the modulus is a power of two.
     pub flags: u8,
     pub k: i32,
     pub c: i32,
-    pub m: i32,
-    pub inv: f32,
-    pub linmask: i32,
-    pub xormask: i32,
-    pub k16: i16,
-    pub c16: i16,
-    pub linmask16: i16,
-    pub xormask16: i16,
-    pub mask16: i16
+    pub m: i32
 }
 
 pub struct FastEnigma {
     pub rounds: Vec<EnigmaRound>,
     pub tail_ops: Vec<PsOp>,
+    /// The same rounds for `enigma_block`; empty when they do not fit in 16 bits.
+    pub steps: Vec<EnigmaStep>,
+    /// The odd modulus of the steps up to `split`, and the mask of the ones after it.
+    pub p: i32,
     pub split: u64,
-    pub mod_pure_add: bool
+    pub mask: i32
 }
+
+/// One round on 16-bit lanes: `x = x + f(y)` or `x ^ f(y)`, with x and y trading places every round.
+@derive(Copy)
+pub struct EnigmaStep {
+    pub kind: EnigmaKind,
+    pub k: i16,
+    pub c: i16,
+    pub cq: i16
+}
+
+/// `Mod*` work modulo p in Montgomery form (`Red` also brings the sum back near zero);
+/// `Bin*` work modulo 2^16, enough for any smaller power of two.
+@derive(Copy, Eq)
+pub enum EnigmaKind { ModQuad, ModQuadRed, ModLin, ModLinRed, BinQuadAdd, BinLinAdd, BinQuadXor, BinLinXor }
 
 @overflow(wrap)
 fn enigma_round_scalar(r: EnigmaRound, x: i32, y: i32) -> (i32, i32) {
@@ -845,109 +1012,211 @@ fn enigma_run_scalar(rounds: [EnigmaRound], x0: i32, y0: i32) -> (i32, i32) {
     (x, y)
 }
 
-@overflow(wrap)
-fn enigma_mod_vec(t: simd<i32, 8>, m: i32, inv: f32) -> simd<i32, 8> {
-    let tf: simd<f32, 8> = std.simd.i32x8.to_f32(t)
-    let invs: simd<f32, 8> = std.simd.f32x8.splat(inv)
-    let qf: simd<f32, 8> = tf * invs
-    let q: simd<i32, 8> = std.simd.f32x8.to_i32(qf)
-    let mv: simd<i32, 8> = std.simd.i32x8.splat(m)
-    let r0: simd<i32, 8> = t - q * mv
-    std.simd.i32x8.select(r0 >= mv, r0 - mv, r0)
-}
+/// Pixels that go through the rounds together.
+const ENIGMA_LANES: u64 = 2048u64
+/// Largest absolute value a lane may keep without being reduced: the next round still fits in 16 bits.
+const ENIGMA_LIMIT: i64 = 14000i64
 
-@overflow(wrap)
-fn enigma_run_vec_range(rounds: [EnigmaRound], start: u64, end: u64, x0: simd<i32, 8>, y0: simd<i32, 8>) -> (simd<i32, 8>, simd<i32, 8>) {
-    let x: simd<i32, 8> = x0
-    let y: simd<i32, 8> = y0
-    for i in start..end {
-        let r = rounds[i]
-        let cv: simd<i32, 8> = std.simd.i32x8.splat(r.c)
-        let lm: simd<i32, 8> = std.simd.i32x8.splat(r.linmask)
-        let kv: simd<i32, 8> = std.simd.i32x8.splat(r.k)
-        let mult: simd<i32, 8> = y ^ ((y ^ cv) & lm)
-        let f: simd<i32, 8> = y * mult + kv
-        let addv: simd<i32, 8> = x + f
-        let xorv: simd<i32, 8> = x ^ f
-        let xm: simd<i32, 8> = std.simd.i32x8.splat(r.xormask)
-        let t0: simd<i32, 8> = addv ^ ((addv ^ xorv) & xm)
-        let t: simd<i32, 8> = if (r.flags & 4u8) != 0u8 {
-            t0 & std.simd.i32x8.splat(r.m - 1i32)
-        } else {
-            enigma_mod_vec(t0, r.m, r.inv)
-        }
-        x = y
-        y = t
+/// Inverse of `a` modulo `n`, or 0 when there is none.
+fn inverse_mod(a: i64, n: i64) -> i64 {
+    let (r0, r1, t0, t1) = (n, a % n, 0i64, 1i64)
+    while r1 != 0i64 {
+        let q = r0 / r1
+        let r2 = r0 - q * r1
+        r0 = r1
+        r1 = r2
+        let t2 = t0 - q * t1
+        t0 = t1
+        t1 = t2
     }
-    (x, y)
+    if r0 != 1i64 { 0i64 } else { (t0 % n + n) % n }
 }
 
-fn enigma_run_vec(rounds: [EnigmaRound], x0: simd<i32, 8>, y0: simd<i32, 8>) -> (simd<i32, 8>, simd<i32, 8>) {
-    enigma_run_vec_range(rounds, 0u64, rounds.len(), x0, y0)
+/// `v` modulo `p` (v >= 0), in [-p/2, p/2].
+fn centred_mod(v: i64, p: i64) -> i64 {
+    let r = v % p
+    if r > p / 2i64 { r - p } else { r }
+}
+
+/// Prepares the rounds for `enigma_block`: first the ones modulo one odd p, then the ones modulo one power of two.
+/// The state modulo p is x·2^16 (Montgomery), so a product needs no division. Values are only brought back
+/// near zero when the bound tracked here says that the next rounds could overflow.
+fn enigma_compile(move rounds: Vec<EnigmaRound>, move tail_ops: Vec<PsOp>) -> FastEnigma {
+    let n = rounds.len()
+    let split = 0u64
+    while split < n && (rounds[split].flags & 4u8) == 0u8 { split += 1u64 }
+    let p = if split > 0u64 { rounds[0].m.to_i64() } else { 1i64 }
+    let mask = if split < n { rounds[n - 1u64].m - 1i32 } else { 0i32 }
+    // The reduction rounds to multiples of 4096, which p has to be close to.
+    let fits = (split == 0u64 || (p % 2i64 == 1i64 && p > 2900i64 && p < 4096i64)) && n - split != 1u64
+    let pinv = if fits { centred_mod(inverse_mod(p, 65536i64), 65536i64) } else { 0i64 }
+    let steps: Vec<EnigmaStep> = Vec.with_capacity(n)
+    let (bx, by) = (p / 2i64 + 1i64, p / 2i64 + 1i64)
+    for i in 0..n {
+        if !fits { break }
+        let r = rounds[i]
+        let lin = (r.flags & 1u8) != 0u8
+        if i >= split {
+            if r.m - 1i32 != mask { fits = false; break }
+            let kind: EnigmaKind = if (r.flags & 2u8) != 0u8 {
+                if lin { .BinLinXor } else { .BinQuadXor }
+            } else if lin { .BinLinAdd } else { .BinQuadAdd }
+            steps.push(EnigmaStep { kind: kind, k: r.k.to_i16(), c: r.c.to_i16(), cq: 0i16 })
+            continue
+        }
+        if r.m.to_i64() != p || (r.flags & 2u8) != 0u8 { fits = false; break }
+        let grow = p / 2i64 + 2i64
+        if lin {
+            // c·y + k = c·(y + k/c)
+            let ci = inverse_mod(r.c.to_i64(), p)
+            if ci == 0i64 { fits = false; break }
+            let c = centred_mod(r.c.to_i64() * 65536i64, p)
+            let d = centred_mod(r.k.to_i64() * ci % p * 65536i64, p)
+            let nb = bx + grow + (by + p / 2i64) * p / 2i64 / 65536i64
+            let kind: EnigmaKind = if nb > ENIGMA_LIMIT { .ModLinRed } else { .ModLin }
+            steps.push(EnigmaStep { kind: kind, k: d.to_i16(), c: c.to_i16(),
+                cq: centred_mod(((c * pinv) % 65536i64 + 65536i64) % 65536i64, 65536i64).to_i16() })
+            bx = if nb > ENIGMA_LIMIT { enigma_reduced(nb, p) } else { nb }
+        } else {
+            let nb = bx + p / 2i64 + grow + by * by / 65536i64
+            let kind: EnigmaKind = if nb > ENIGMA_LIMIT { .ModQuadRed } else { .ModQuad }
+            steps.push(EnigmaStep { kind: kind, k: centred_mod(r.k.to_i64() * 65536i64, p).to_i16(), c: 0i16, cq: pinv.to_i16() })
+            bx = if nb > ENIGMA_LIMIT { enigma_reduced(nb, p) } else { nb }
+        }
+        let kept = by
+        by = bx
+        bx = kept
+    }
+    if !fits { steps.clear() }
+    FastEnigma { rounds: rounds, tail_ops: tail_ops, steps: steps, p: p.to_i32(), split: split, mask: mask }
+}
+
+/// Bound after `enigma_reduce` of a value of at most `b`.
+fn enigma_reduced(b: i64, p: i64) -> i64 {
+    2048i64 + ((b + 2048i64) >> 12i64) * (4096i64 - p)
+}
+
+/// Runs every round on 2048 pixels, with coordinates in [0, 4096).
+@overflow(wrap)
+fn enigma_block(fe: FastEnigma, mut xs: [i32; 2048], mut ys: [i32; 2048]) {
+    let a: [i16; 2048] = [0i16; 2048]
+    let b: [i16; 2048] = [0i16; 2048]
+    let modular = fe.split > 0u64
+    let half = fe.p / 2i32
+    let r1 = 65536i32 % fe.p
+    for i in 0..ENIGMA_LANES {
+        let (x, y) = (xs[i], ys[i])
+        if modular {
+            x = x * r1 % fe.p
+            y = y * r1 % fe.p
+            if x > half { x -= fe.p }
+            if y > half { y -= fe.p }
+        }
+        a[i] = x.to_i16()
+        b[i] = y.to_i16()
+    }
+    let steps = fe.steps.view_of()
+    enigma_steps(steps[0..fe.split], mut a, mut b, fe.p.to_i16())
+    if modular {
+        let back = inverse_mod(r1.to_i64(), fe.p.to_i64()).to_i32()
+        for i in 0..ENIGMA_LANES {
+            let x = a[i].to_i32() % fe.p
+            let y = b[i].to_i32() % fe.p
+            if x < 0i32 { x += fe.p }
+            if y < 0i32 { y += fe.p }
+            a[i] = (x * back % fe.p).to_i16()
+            b[i] = (y * back % fe.p).to_i16()
+        }
+    }
+    enigma_steps(steps[fe.split..steps.len()], mut a, mut b, 0i16)
+    let mask = if fe.mask > 0i32 { fe.mask } else { 32767i32 }
+    for i in 0..ENIGMA_LANES {
+        xs[i] = a[i].to_i32() & mask
+        ys[i] = b[i].to_i32() & mask
+    }
+}
+
+/// Leaves the state in (a, b); each step writes one of the two, by turns.
+fn enigma_steps(steps: [EnigmaStep], mut a: [i16; 2048], mut b: [i16; 2048], p: i16) {
+    let i = 0u64
+    while i + 1u64 < steps.len() {
+        enigma_step(steps[i], mut a, b, p)
+        enigma_step(steps[i + 1u64], mut b, a, p)
+        i += 2u64
+    }
+    if i < steps.len() {
+        enigma_step(steps[i], mut a, b, p)
+        for j in 0..ENIGMA_LANES {
+            let t = a[j]
+            a[j] = b[j]
+            b[j] = t
+        }
+    }
+}
+
+@inline(always)
+fn enigma_step(s: EnigmaStep, mut xs: [i16; 2048], ys: [i16; 2048], p: i16) {
+    match s.kind {
+        .ModQuad => enigma_mod_quad(mut xs, ys, s.k, s.cq, p),
+        .ModQuadRed => { enigma_mod_quad(mut xs, ys, s.k, s.cq, p); enigma_reduce(mut xs, p) }
+        .ModLin => enigma_mod_lin(mut xs, ys, s.k, s.c, s.cq, p),
+        .ModLinRed => { enigma_mod_lin(mut xs, ys, s.k, s.c, s.cq, p); enigma_reduce(mut xs, p) }
+        .BinQuadAdd => enigma_bin_quad_add(mut xs, ys, s.k),
+        .BinLinAdd => enigma_bin_lin_add(mut xs, ys, s.k, s.c),
+        .BinQuadXor => enigma_bin_quad_xor(mut xs, ys, s.k),
+        .BinLinXor => enigma_bin_lin_xor(mut xs, ys, s.k, s.c)
+    }
+}
+
+// These loops are written for the compiler to turn into 16-bit SIMD: a 16 x 16 product kept in 32 bits and its high half.
+@overflow(wrap)
+@inline(never)
+fn enigma_mod_quad(mut xs: [i16; 2048], ys: [i16; 2048], k: i16, pinv: i16, p: i16) {
+    for i in 0..ENIGMA_LANES {
+        let y = ys[i]
+        let m = y * y * pinv
+        xs[i] = xs[i] + k + ((y.to_i32() * y.to_i32() - m.to_i32() * p.to_i32()) >> 16i32).to_i16()
+    }
 }
 
 @overflow(wrap)
-fn enigma_run_vec_pair(rounds: [EnigmaRound], start: u64, end: u64,
-    ax0: simd<i32, 8>, ay0: simd<i32, 8>, bx0: simd<i32, 8>, by0: simd<i32, 8>)
-    -> (simd<i32, 8>, simd<i32, 8>, simd<i32, 8>, simd<i32, 8>) {
-    let ax: simd<i32, 8> = ax0
-    let ay: simd<i32, 8> = ay0
-    let bx: simd<i32, 8> = bx0
-    let by: simd<i32, 8> = by0
-    for i in start..end {
-        let r = rounds[i]
-        let cv: simd<i32, 8> = std.simd.i32x8.splat(r.c)
-        let lm: simd<i32, 8> = std.simd.i32x8.splat(r.linmask)
-        let kv: simd<i32, 8> = std.simd.i32x8.splat(r.k)
-        let xm: simd<i32, 8> = std.simd.i32x8.splat(r.xormask)
-        let amult: simd<i32, 8> = ay ^ ((ay ^ cv) & lm)
-        let af: simd<i32, 8> = ay * amult + kv
-        let aadd: simd<i32, 8> = ax + af
-        let axor: simd<i32, 8> = ax ^ af
-        let at0: simd<i32, 8> = aadd ^ ((aadd ^ axor) & xm)
-        let bmult: simd<i32, 8> = by ^ ((by ^ cv) & lm)
-        let bf: simd<i32, 8> = by * bmult + kv
-        let badd: simd<i32, 8> = bx + bf
-        let bxor: simd<i32, 8> = bx ^ bf
-        let bt0: simd<i32, 8> = badd ^ ((badd ^ bxor) & xm)
-        let at: simd<i32, 8> = if (r.flags & 4u8) != 0u8 {
-            at0 & std.simd.i32x8.splat(r.m - 1i32)
-        } else {
-            enigma_mod_vec(at0, r.m, r.inv)
-        }
-        let bt: simd<i32, 8> = if (r.flags & 4u8) != 0u8 {
-            bt0 & std.simd.i32x8.splat(r.m - 1i32)
-        } else {
-            enigma_mod_vec(bt0, r.m, r.inv)
-        }
-        ax = ay
-        ay = at
-        bx = by
-        by = bt
+@inline(never)
+fn enigma_mod_lin(mut xs: [i16; 2048], ys: [i16; 2048], d: i16, c: i16, cq: i16, p: i16) {
+    for i in 0..ENIGMA_LANES {
+        let y = ys[i] + d
+        let m = y * cq
+        xs[i] = xs[i] + ((y.to_i32() * c.to_i32() - m.to_i32() * p.to_i32()) >> 16i32).to_i16()
     }
-    (ax, ay, bx, by)
 }
 
 @overflow(wrap)
-fn enigma_run_vec16(rounds: [EnigmaRound], start: u64, x0: simd<i16, 16>, y0: simd<i16, 16>) -> (simd<i16, 16>, simd<i16, 16>) {
-    let x: simd<i16, 16> = x0
-    let y: simd<i16, 16> = y0
-    for i in start..rounds.len() {
-        let r = rounds[i]
-        let cv: simd<i16, 16> = std.simd.i16x16.splat(r.c16)
-        let lm: simd<i16, 16> = std.simd.i16x16.splat(r.linmask16)
-        let kv: simd<i16, 16> = std.simd.i16x16.splat(r.k16)
-        let mult: simd<i16, 16> = y ^ ((y ^ cv) & lm)
-        let f: simd<i16, 16> = y * mult + kv
-        let addv: simd<i16, 16> = x + f
-        let xorv: simd<i16, 16> = x ^ f
-        let xm: simd<i16, 16> = std.simd.i16x16.splat(r.xormask16)
-        let t0: simd<i16, 16> = addv ^ ((addv ^ xorv) & xm)
-        let t: simd<i16, 16> = t0 & std.simd.i16x16.splat(r.mask16)
-        x = y
-        y = t
-    }
-    (x, y)
+@inline(never)
+fn enigma_reduce(mut xs: [i16; 2048], p: i16) {
+    for i in 0..ENIGMA_LANES { xs[i] = xs[i] - ((xs[i] + 2048i16) >> 12i16) * p }
+}
+
+@overflow(wrap)
+@inline(never)
+fn enigma_bin_quad_add(mut xs: [i16; 2048], ys: [i16; 2048], k: i16) {
+    for i in 0..ENIGMA_LANES { xs[i] = xs[i] + ys[i] * ys[i] + k }
+}
+
+@overflow(wrap)
+@inline(never)
+fn enigma_bin_lin_add(mut xs: [i16; 2048], ys: [i16; 2048], k: i16, c: i16) {
+    for i in 0..ENIGMA_LANES { xs[i] = xs[i] + ys[i] * c + k }
+}
+
+@overflow(wrap)
+@inline(never)
+fn enigma_bin_quad_xor(mut xs: [i16; 2048], ys: [i16; 2048], k: i16) {
+    for i in 0..ENIGMA_LANES { xs[i] = xs[i] ^ (ys[i] * ys[i] + k) }
+}
+
+@overflow(wrap)
+@inline(never)
+fn enigma_bin_lin_xor(mut xs: [i16; 2048], ys: [i16; 2048], k: i16, c: i16) {
+    for i in 0..ENIGMA_LANES { xs[i] = xs[i] ^ (ys[i] * c + k) }
 }
 
 fn enigma_classify_round(seg: [PsOp]) -> Option<EnigmaRound> {
@@ -1014,10 +1283,7 @@ fn enigma_classify_round(seg: [PsOp]) -> Option<EnigmaRound> {
         if want != outs[5][1] { return .None }
         let mutflags: u8 = if is_xor { 2u8 } else { 0u8 }
         if (m & (m - 1i32)) == 0i32 { mutflags |= 4u8 }
-        let inv: f32 = (1.0f32 / m.to_f32()) * 0.999999f32
-        let xm: i32 = if is_xor { -1i32 } else { 0i32 }
-        return .Some(EnigmaRound { flags: mutflags, k: kq.to_i32(), c: 0i32, m: m, inv: inv, linmask: 0i32, xormask: xm,
-            k16: kq.to_i16(), c16: 0i16, linmask16: 0i16, xormask16: xm.to_i16(), mask16: (m - 1i32).to_i16() })
+        return .Some(EnigmaRound { flags: mutflags, k: kq.to_i32(), c: 0i32, m: m })
     }
     if lin_ok && !quad_ok {
         let x = 5i64
@@ -1028,10 +1294,7 @@ fn enigma_classify_round(seg: [PsOp]) -> Option<EnigmaRound> {
         if want != outs[5][1] { return .None }
         let mutflags: u8 = (if is_xor { 2u8 } else { 0u8 }) | 1u8
         if (m & (m - 1i32)) == 0i32 { mutflags |= 4u8 }
-        let inv: f32 = (1.0f32 / m.to_f32()) * 0.999999f32
-        let xm: i32 = if is_xor { -1i32 } else { 0i32 }
-        return .Some(EnigmaRound { flags: mutflags, k: kl.to_i32(), c: cl.to_i32(), m: m, inv: inv, linmask: -1i32, xormask: xm,
-            k16: kl.to_i16(), c16: cl.to_i16(), linmask16: -1i16, xormask16: xm.to_i16(), mask16: (m - 1i32).to_i16() })
+        return .Some(EnigmaRound { flags: mutflags, k: kl.to_i32(), c: cl.to_i32(), m: m })
     }
     .None
 }
@@ -1087,13 +1350,7 @@ pub fn try_fast_enigma(f: PdfFunc) -> Option<FastEnigma> {
     let tail_ops: Vec<PsOp> = Vec.with_capacity(ops.len() - start)
     for i in start..ops.len() { tail_ops.push(ops[i]) }
     if tail_ops.len() < 4u64 { return .None }
-    let split: u64 = rounds.len()
-    while split > 0u64 && (rounds[split - 1u64].flags & 4u8) != 0u8 { split -= 1u64 }
-    let mod_pure_add = true
-    for i in 0..split {
-        if (rounds[i].flags & 6u8) != 0u8 { mod_pure_add = false }
-    }
-    let fe = FastEnigma { rounds: rounds, tail_ops: tail_ops, split: split, mod_pure_add: mod_pure_add }
+    let fe = enigma_compile(move rounds, move tail_ops)
     // End-to-end verify compiled scalar evaluator against the original calls on samples.
     let samples: [[f64; 2]; 3] = [[0.5, 0.5], [123.7, 45.2], [999.1, 1.9]]
     for p in 0..3u64 {
@@ -1115,79 +1372,24 @@ pub fn try_fast_enigma(f: PdfFunc) -> Option<FastEnigma> {
         if spb != 3u64 { return .None }
         if !near(st[0], a0, 1e-9) || !near(st[1], a1, 1e-9) || !near(st[2], a2, 1e-9) { return .None }
     }
-    // Verify vector evaluator against scalar on 8 sample lanes.
-    let vx: [i32; 8] = [0i32, 1i32, 17i32, 123i32, 500i32, 777i32, 999i32, 4092i32]
-    let vy: [i32; 8] = [0i32, 4092i32, 33i32, 250i32, 901i32, 12i32, 1000i32, 4091i32]
-    let xv: simd<i32, 8> = std.simd.i32x8.from_array(vx)
-    let yv: simd<i32, 8> = std.simd.i32x8.from_array(vy)
-    let (rx, ry) = enigma_run_vec(fe.rounds.view_of(), xv, yv)
-    for lane in 0..8u64 {
-        let sx = enigma_run_scalar(fe.rounds.view_of(), vx[lane], vy[lane])
-        if std.simd.i32x8.lane(rx, lane) != sx.0 || std.simd.i32x8.lane(ry, lane) != sx.1 {
-            return .None
+    // The 16-bit evaluator must give the same as the scalar one across the whole range.
+    if fe.steps.len() > 0u64 {
+        let xs: [i32; 2048] = [0i32; 2048]
+        let ys: [i32; 2048] = [0i32; 2048]
+        for i in 0..ENIGMA_LANES {
+            xs[i] = (i * 1237u64 % 4096u64).to_i32()
+            ys[i] = (4095u64 - i * 2903u64 % 4096u64).to_i32()
         }
-    }
-    // verify the 16-lane suffix path when present
-    if fe.split < fe.rounds.len() {
-        let ix: [i32; 16] = [0i32, 1i32, 17i32, 123i32, 500i32, 777i32, 999i32, 3918i32,
-            2i32, 345i32, 3900i32, 4092i32, 777i32, 12i32, 1000i32, 4091i32]
-        let iy: [i32; 16] = [0i32, 4092i32, 33i32, 250i32, 901i32, 12i32, 1000i32, 4091i32,
-            17i32, 3999i32, 2i32, 4090i32, 500i32, 345i32, 123i32, 3900i32]
-        let a0: [i32; 8] = [ix[0], ix[1], ix[2], ix[3], ix[4], ix[5], ix[6], ix[7]]
-        let a1: [i32; 8] = [ix[8], ix[9], ix[10], ix[11], ix[12], ix[13], ix[14], ix[15]]
-        let b0: [i32; 8] = [iy[0], iy[1], iy[2], iy[3], iy[4], iy[5], iy[6], iy[7]]
-        let b1: [i32; 8] = [iy[8], iy[9], iy[10], iy[11], iy[12], iy[13], iy[14], iy[15]]
-        let (pa, pb) = enigma_run_vec_range(fe.rounds.view_of(), 0u64, fe.split, std.simd.i32x8.from_array(a0), std.simd.i32x8.from_array(b0))
-        let (pc, pd) = enigma_run_vec_range(fe.rounds.view_of(), 0u64, fe.split, std.simd.i32x8.from_array(a1), std.simd.i32x8.from_array(b1))
-        let sx16: [i16; 16] = [0i16; 16]
-        let sy16: [i16; 16] = [0i16; 16]
-        for lane in 0..8u64 {
-            sx16[lane] = std.simd.i32x8.lane(pa, lane).to_i16()
-            sy16[lane] = std.simd.i32x8.lane(pb, lane).to_i16()
-            sx16[lane + 8u64] = std.simd.i32x8.lane(pc, lane).to_i16()
-            sy16[lane + 8u64] = std.simd.i32x8.lane(pd, lane).to_i16()
-        }
-        let (qx, qy) = enigma_run_vec16(fe.rounds.view_of(), fe.split, std.simd.i16x16.from_array(sx16), std.simd.i16x16.from_array(sy16))
-        for lane in 0..16u64 {
-            let sx = enigma_run_scalar(fe.rounds.view_of(), ix[lane], iy[lane])
-            if std.simd.i16x16.lane(qx, lane).to_i32() != sx.0 || std.simd.i16x16.lane(qy, lane).to_i32() != sx.1 {
-                return .None
-            }
+        let xr = xs
+        let yr = ys
+        enigma_block(fe, mut xr, mut yr)
+        for i in 0..16u64 {
+            let lane = i * 136u64
+            let (sx, sy) = enigma_run_scalar(fe.rounds.view_of(), xs[lane], ys[lane])
+            if xr[lane] != sx || yr[lane] != sy { return .None }
         }
     }
     .Some(fe)
-}
-
-fn enigma_render_group16(fe: FastEnigma, xs: [i32; 16], ys: [i32; 16], cnt: u64, mut st: [f64; 64], mut out: [f32], off: u64) {
-    let a0: [i32; 8] = [xs[0], xs[1], xs[2], xs[3], xs[4], xs[5], xs[6], xs[7]]
-    let a1: [i32; 8] = [xs[8], xs[9], xs[10], xs[11], xs[12], xs[13], xs[14], xs[15]]
-    let b0: [i32; 8] = [ys[0], ys[1], ys[2], ys[3], ys[4], ys[5], ys[6], ys[7]]
-    let b1: [i32; 8] = [ys[8], ys[9], ys[10], ys[11], ys[12], ys[13], ys[14], ys[15]]
-    let (pa, pb, pc, pd) = enigma_run_vec_pair(fe.rounds.view_of(), 0u64, fe.split, std.simd.i32x8.from_array(a0), std.simd.i32x8.from_array(b0), std.simd.i32x8.from_array(a1), std.simd.i32x8.from_array(b1))
-    let sx16: [i16; 16] = [0i16; 16]
-    let sy16: [i16; 16] = [0i16; 16]
-    for lane in 0..8u64 {
-        sx16[lane] = std.simd.i32x8.lane(pa, lane).to_i16()
-        sy16[lane] = std.simd.i32x8.lane(pb, lane).to_i16()
-        sx16[lane + 8u64] = std.simd.i32x8.lane(pc, lane).to_i16()
-        sy16[lane + 8u64] = std.simd.i32x8.lane(pd, lane).to_i16()
-    }
-    let (qx, qy) = enigma_run_vec16(fe.rounds.view_of(), fe.split, std.simd.i16x16.from_array(sx16), std.simd.i16x16.from_array(sy16))
-    for lane in 0..cnt {
-        st[0] = std.simd.i16x16.lane(qx, lane).to_i32().to_f64()
-        st[1] = std.simd.i16x16.lane(qy, lane).to_i32().to_f64()
-        let sp = ps_exec_ops(fe.tail_ops.view_of(), mut st, 2u64) ?? 0u64
-        let di = off + lane * 3u64
-        if sp == 3u64 {
-            out[di] = clamp01(st[0]).to_f32()
-            out[di + 1u64] = clamp01(st[1]).to_f32()
-            out[di + 2u64] = clamp01(st[2]).to_f32()
-        } else {
-            out[di] = 0.0f32
-            out[di + 1u64] = 0.0f32
-            out[di + 2u64] = 0.0f32
-        }
-    }
 }
 
 pub fn fast_enigma_try_paint(mut c: Canvas, sh: Shading, ctm: Matrix, mask_cov: [f32], use_cov: bool,
@@ -1213,62 +1415,45 @@ pub fn fast_enigma_try_paint(mut c: Canvas, sh: Shading, ctm: Matrix, mask_cov: 
     let inv = ctm.inverse()
     let inv_s = sh.matrix.inverse()
     let row_len = bw * 3u64
-    let out: Vec<f32> = Vec.filled(bh * row_len, 0.0f32)
-    let rows_per: u64 = if bh >= 16u64 { 4u64 } else { 1u64 }
-    let chunk_len = rows_per * row_len
-    if std.tasks.Tasks.width() > 1u64 && bh > 1u64 && chunk_len > 0u64 {
-        let out_slice: [f32] = out.slice_mut(0u64, out.len())
-        std.tasks.par_for_chunks_mut(mut out_slice, chunk_len, { (ci: u64, mut chunk: [f32]) -> () => {
-            let st: [f64; 64] = [0.0; 64]
-            let start_row = ci * rows_per
-            let nrows = chunk.len() / row_len
-            let xs: [i32; 64] = [0i32; 64]
-            let ys: [i32; 64] = [0i32; 64]
-            for lr in 0..nrows {
-                let gy = y0 + (start_row + lr).to_i64()
-                let py = gy.to_f64() + 0.5
-                let roff = lr * row_len
-                let col = 0u64
-                while col < bw {
-                    let cnt = if bw - col >= 64u64 { 64u64 } else { bw - col }
-                    for lane in 0..64u64 {
-                        let lc = if lane < cnt { col + lane } else { col + cnt - 1u64 }
-                        let gx = x0 + lc.to_i64()
-                        let px = gx.to_f64() + 0.5
-                        let (wx, wy) = inv.apply(px, py)
-                        let (ux, uy) = inv_s.apply(wx, wy)
-                        xs[lane] = std.f64.trunc(ux).to_i32()
-                        ys[lane] = std.f64.trunc(uy).to_i32()
-                    }
-                    enigma_render_group64(fe, xs, ys, cnt, mut st, mut chunk, roff + col * 3u64)
-                    col += cnt
-                }
-            }
-        } })
-    } else {
-        let st: [f64; 64] = [0.0; 64]
-        let xs: [i32; 64] = [0i32; 64]
-        let ys: [i32; 64] = [0i32; 64]
-        let row = 0u64
-        while row < bh {
-            let py = (y0 + row.to_i64()).to_f64() + 0.5
-            let col = 0u64
-            while col < bw {
-                let cnt = if bw - col >= 64u64 { 64u64 } else { bw - col }
-                for lane in 0..64u64 {
-                    let lc = if lane < cnt { col + lane } else { col + cnt - 1u64 }
-                    let px = (x0 + lc.to_i64()).to_f64() + 0.5
-                    let (wx, wy) = inv.apply(px, py)
-                    let (ux, uy) = inv_s.apply(wx, wy)
-                    xs[lane] = std.f64.trunc(ux).to_i32()
-                    ys[lane] = std.f64.trunc(uy).to_i32()
-                }
-                enigma_render_group64(fe, xs, ys, cnt, mut st, mut out, row * row_len + col * 3u64)
-                col += cnt
-            }
-            row += 1u64
-        }
+    // The kernels take coordinates below 4096; the map is affine, so the corners bound every pixel.
+    for q in 0..4u64 {
+        let (wx, wy) = inv.apply(if q % 2u64 == 0u64 { rx0 } else { rx1 }, if q < 2u64 { ry0 } else { ry1 })
+        let (ux, uy) = inv_s.apply(wx, wy)
+        if !(ux > -1.0 && uy > -1.0 && ux < 4096.0 && uy < 4096.0) { return false }
     }
+    let out: Vec<f32> = Vec.filled(bh * row_len, 0.0f32)
+    let out_slice: [f32] = out.slice_mut(0u64, out.len())
+    std.tasks.par_for_chunks_mut(mut out_slice, ENIGMA_LANES * 3u64, { (ci: u64, mut chunk: [f32]) -> () => {
+        let xs: [i32; 2048] = [0i32; 2048]
+        let ys: [i32; 2048] = [0i32; 2048]
+        let cnt = chunk.len() / 3u64
+        for lane in 0..cnt {
+            let at = ci * ENIGMA_LANES + lane
+            let px = (x0 + (at % bw).to_i64()).to_f64() + 0.5
+            let py = (y0 + (at / bw).to_i64()).to_f64() + 0.5
+            let (wx, wy) = inv.apply(px, py)
+            let (ux, uy) = inv_s.apply(wx, wy)
+            xs[lane] = std.f64.trunc(ux).to_i32()
+            ys[lane] = std.f64.trunc(uy).to_i32()
+        }
+        if fe.steps.len() > 0u64 {
+            enigma_block(fe, mut xs, mut ys)
+        } else {
+            for lane in 0..cnt {
+                let (xr, yr) = enigma_run_scalar(fe.rounds.view_of(), xs[lane], ys[lane])
+                xs[lane] = xr
+                ys[lane] = yr
+            }
+        }
+        let st: [f64; 64] = [0.0; 64]
+        for lane in 0..cnt {
+            st[0] = xs[lane].to_f64()
+            st[1] = ys[lane].to_f64()
+            if ps_exec_ops(fe.tail_ops.view_of(), mut st, 2u64) is .Some(3u64) {
+                for ch in 0..3u64 { chunk[lane * 3u64 + ch] = clamp01(st[ch]).to_f32() }
+            }
+        }
+    } })
     if use_cov {
         let row: u64 = 0u64
         while row < bh {
@@ -1307,849 +1492,3 @@ pub fn fast_enigma_try_paint(mut c: Canvas, sh: Shading, ctm: Matrix, mask_cov: 
     true
 }
 
-@inline
-@overflow(wrap)
-fn enigma_mod_f32(t: simd<f32, 8>, m: simd<f32, 8>, inv: simd<f32, 8>) -> simd<f32, 8> {
-    let magic = std.simd.f32x8.splat(8388608.0f32)
-    let q = (t * inv + magic) - magic
-    let r0 = t - q * m
-    let zero = std.simd.f32x8.splat(0.0f32)
-    std.simd.f32x8.select(r0 < zero, r0 + m, r0)
-}
-
-@overflow(wrap)
-fn enigma_run_vec_quad_f32(rounds: [EnigmaRound], start: u64, end: u64,
-    ax0: simd<i32, 8>, ay0: simd<i32, 8>,
-    bx0: simd<i32, 8>, by0: simd<i32, 8>,
-    cx0: simd<i32, 8>, cy0: simd<i32, 8>,
-    dx0: simd<i32, 8>, dy0: simd<i32, 8>)
-    -> (simd<i32, 8>, simd<i32, 8>, simd<i32, 8>, simd<i32, 8>,
-        simd<i32, 8>, simd<i32, 8>, simd<i32, 8>, simd<i32, 8>) {
-    let ax: simd<f32, 8> = std.simd.i32x8.to_f32(ax0); let ay: simd<f32, 8> = std.simd.i32x8.to_f32(ay0)
-    let bx: simd<f32, 8> = std.simd.i32x8.to_f32(bx0); let by: simd<f32, 8> = std.simd.i32x8.to_f32(by0)
-    let cx: simd<f32, 8> = std.simd.i32x8.to_f32(cx0); let cy: simd<f32, 8> = std.simd.i32x8.to_f32(cy0)
-    let dx: simd<f32, 8> = std.simd.i32x8.to_f32(dx0); let dy: simd<f32, 8> = std.simd.i32x8.to_f32(dy0)
-    for i in start..end {
-        let r = rounds[i]
-        let m: simd<f32, 8> = std.simd.f32x8.splat(r.m.to_f32())
-        let inv: simd<f32, 8> = std.simd.f32x8.splat(r.inv * 1.000002f32)
-        let k: simd<f32, 8> = std.simd.f32x8.splat(r.k.to_f32())
-        let lin = std.simd.boolx8.splat((r.flags & 1u8) != 0u8)
-        let c: simd<f32, 8> = std.simd.f32x8.splat(r.c.to_f32())
-        let af = std.simd.f32x8.fma(ay, std.simd.f32x8.select(lin, c, ay), k)
-        let bf = std.simd.f32x8.fma(by, std.simd.f32x8.select(lin, c, by), k)
-        let cf = std.simd.f32x8.fma(cy, std.simd.f32x8.select(lin, c, cy), k)
-        let df = std.simd.f32x8.fma(dy, std.simd.f32x8.select(lin, c, dy), k)
-        let at = enigma_mod_f32(ax + af, m, inv)
-        let bt = enigma_mod_f32(bx + bf, m, inv)
-        let ct = enigma_mod_f32(cx + cf, m, inv)
-        let dt = enigma_mod_f32(dx + df, m, inv)
-        ax = ay; ay = at
-        bx = by; by = bt
-        cx = cy; cy = ct
-        dx = dy; dy = dt
-    }
-    (std.simd.f32x8.to_i32(ax), std.simd.f32x8.to_i32(ay),
-     std.simd.f32x8.to_i32(bx), std.simd.f32x8.to_i32(by),
-     std.simd.f32x8.to_i32(cx), std.simd.f32x8.to_i32(cy),
-     std.simd.f32x8.to_i32(dx), std.simd.f32x8.to_i32(dy))
-}
-
-@overflow(wrap)
-fn enigma_run_vec_quad(rounds: [EnigmaRound], start: u64, end: u64,
-    ax0: simd<i32, 8>, ay0: simd<i32, 8>,
-    bx0: simd<i32, 8>, by0: simd<i32, 8>,
-    cx0: simd<i32, 8>, cy0: simd<i32, 8>,
-    dx0: simd<i32, 8>, dy0: simd<i32, 8>)
-    -> (simd<i32, 8>, simd<i32, 8>, simd<i32, 8>, simd<i32, 8>,
-        simd<i32, 8>, simd<i32, 8>, simd<i32, 8>, simd<i32, 8>) {
-    let ax: simd<i32, 8> = ax0; let ay: simd<i32, 8> = ay0
-    let bx: simd<i32, 8> = bx0; let by: simd<i32, 8> = by0
-    let cx: simd<i32, 8> = cx0; let cy: simd<i32, 8> = cy0
-    let dx: simd<i32, 8> = dx0; let dy: simd<i32, 8> = dy0
-    for i in start..end {
-        let r = rounds[i]
-        let cv: simd<i32, 8> = std.simd.i32x8.splat(r.c)
-        let lm: simd<i32, 8> = std.simd.i32x8.splat(r.linmask)
-        let kv: simd<i32, 8> = std.simd.i32x8.splat(r.k)
-        let xm: simd<i32, 8> = std.simd.i32x8.splat(r.xormask)
-        let am: simd<i32, 8> = ay ^ ((ay ^ cv) & lm)
-        let af: simd<i32, 8> = ay * am + kv
-        let aa: simd<i32, 8> = ax + af
-        let ao: simd<i32, 8> = ax ^ af
-        let at0: simd<i32, 8> = aa ^ ((aa ^ ao) & xm)
-        let bm: simd<i32, 8> = by ^ ((by ^ cv) & lm)
-        let bf: simd<i32, 8> = by * bm + kv
-        let ba: simd<i32, 8> = bx + bf
-        let bo: simd<i32, 8> = bx ^ bf
-        let bt0: simd<i32, 8> = ba ^ ((ba ^ bo) & xm)
-        let cm: simd<i32, 8> = cy ^ ((cy ^ cv) & lm)
-        let cf: simd<i32, 8> = cy * cm + kv
-        let ca: simd<i32, 8> = cx + cf
-        let co: simd<i32, 8> = cx ^ cf
-        let ct0: simd<i32, 8> = ca ^ ((ca ^ co) & xm)
-        let dm: simd<i32, 8> = dy ^ ((dy ^ cv) & lm)
-        let df: simd<i32, 8> = dy * dm + kv
-        let da: simd<i32, 8> = dx + df
-        let do_: simd<i32, 8> = dx ^ df
-        let dt0: simd<i32, 8> = da ^ ((da ^ do_) & xm)
-        let at: simd<i32, 8> = if (r.flags & 4u8) != 0u8 { at0 & std.simd.i32x8.splat(r.m - 1i32) } else { enigma_mod_vec(at0, r.m, r.inv) }
-        let bt: simd<i32, 8> = if (r.flags & 4u8) != 0u8 { bt0 & std.simd.i32x8.splat(r.m - 1i32) } else { enigma_mod_vec(bt0, r.m, r.inv) }
-        let ct: simd<i32, 8> = if (r.flags & 4u8) != 0u8 { ct0 & std.simd.i32x8.splat(r.m - 1i32) } else { enigma_mod_vec(ct0, r.m, r.inv) }
-        let dt: simd<i32, 8> = if (r.flags & 4u8) != 0u8 { dt0 & std.simd.i32x8.splat(r.m - 1i32) } else { enigma_mod_vec(dt0, r.m, r.inv) }
-        ax = ay; ay = at
-        bx = by; by = bt
-        cx = cy; cy = ct
-        dx = dy; dy = dt
-    }
-    (ax, ay, bx, by, cx, cy, dx, dy)
-}
-
-@overflow(wrap)
-fn enigma_run_vec16_pair(rounds: [EnigmaRound], start: u64,
-    ax0: simd<i16, 16>, ay0: simd<i16, 16>, bx0: simd<i16, 16>, by0: simd<i16, 16>)
-    -> (simd<i16, 16>, simd<i16, 16>, simd<i16, 16>, simd<i16, 16>) {
-    let ax: simd<i16, 16> = ax0; let ay: simd<i16, 16> = ay0
-    let bx: simd<i16, 16> = bx0; let by: simd<i16, 16> = by0
-    for i in start..rounds.len() {
-        let r = rounds[i]
-        let cv: simd<i16, 16> = std.simd.i16x16.splat(r.c16)
-        let lm: simd<i16, 16> = std.simd.i16x16.splat(r.linmask16)
-        let kv: simd<i16, 16> = std.simd.i16x16.splat(r.k16)
-        let xm: simd<i16, 16> = std.simd.i16x16.splat(r.xormask16)
-        let mask: simd<i16, 16> = std.simd.i16x16.splat(r.mask16)
-        let am: simd<i16, 16> = ay ^ ((ay ^ cv) & lm)
-        let af: simd<i16, 16> = ay * am + kv
-        let aa: simd<i16, 16> = ax + af
-        let ao: simd<i16, 16> = ax ^ af
-        let at: simd<i16, 16> = (aa ^ ((aa ^ ao) & xm)) & mask
-        let bm: simd<i16, 16> = by ^ ((by ^ cv) & lm)
-        let bf: simd<i16, 16> = by * bm + kv
-        let ba: simd<i16, 16> = bx + bf
-        let bo: simd<i16, 16> = bx ^ bf
-        let bt: simd<i16, 16> = (ba ^ ((ba ^ bo) & xm)) & mask
-        ax = ay; ay = at
-        bx = by; by = bt
-    }
-    (ax, ay, bx, by)
-}
-
-@overflow(wrap)
-fn enigma_run_vec16_quad(rounds: [EnigmaRound], start: u64,
-    ax0: simd<i16, 16>, ay0: simd<i16, 16>, bx0: simd<i16, 16>, by0: simd<i16, 16>,
-    cx0: simd<i16, 16>, cy0: simd<i16, 16>, dx0: simd<i16, 16>, dy0: simd<i16, 16>)
-    -> (simd<i16, 16>, simd<i16, 16>, simd<i16, 16>, simd<i16, 16>,
-        simd<i16, 16>, simd<i16, 16>, simd<i16, 16>, simd<i16, 16>) {
-    let ax: simd<i16, 16> = ax0; let ay: simd<i16, 16> = ay0
-    let bx: simd<i16, 16> = bx0; let by: simd<i16, 16> = by0
-    let cx: simd<i16, 16> = cx0; let cy: simd<i16, 16> = cy0
-    let dx: simd<i16, 16> = dx0; let dy: simd<i16, 16> = dy0
-    for i in start..rounds.len() {
-        let r = rounds[i]
-        let cv: simd<i16, 16> = std.simd.i16x16.splat(r.c16)
-        let lm: simd<i16, 16> = std.simd.i16x16.splat(r.linmask16)
-        let kv: simd<i16, 16> = std.simd.i16x16.splat(r.k16)
-        let xm: simd<i16, 16> = std.simd.i16x16.splat(r.xormask16)
-        let mask: simd<i16, 16> = std.simd.i16x16.splat(r.mask16)
-        let am: simd<i16, 16> = ay ^ ((ay ^ cv) & lm)
-        let af: simd<i16, 16> = ay * am + kv
-        let aa: simd<i16, 16> = ax + af
-        let ao: simd<i16, 16> = ax ^ af
-        let at: simd<i16, 16> = (aa ^ ((aa ^ ao) & xm)) & mask
-        let bm: simd<i16, 16> = by ^ ((by ^ cv) & lm)
-        let bf: simd<i16, 16> = by * bm + kv
-        let ba: simd<i16, 16> = bx + bf
-        let bo: simd<i16, 16> = bx ^ bf
-        let bt: simd<i16, 16> = (ba ^ ((ba ^ bo) & xm)) & mask
-        let cm: simd<i16, 16> = cy ^ ((cy ^ cv) & lm)
-        let cf: simd<i16, 16> = cy * cm + kv
-        let ca: simd<i16, 16> = cx + cf
-        let co: simd<i16, 16> = cx ^ cf
-        let ct: simd<i16, 16> = (ca ^ ((ca ^ co) & xm)) & mask
-        let dm: simd<i16, 16> = dy ^ ((dy ^ cv) & lm)
-        let df: simd<i16, 16> = dy * dm + kv
-        let da: simd<i16, 16> = dx + df
-        let do_: simd<i16, 16> = dx ^ df
-        let dt: simd<i16, 16> = (da ^ ((da ^ do_) & xm)) & mask
-        ax = ay; ay = at
-        bx = by; by = bt
-        cx = cy; cy = ct
-        dx = dy; dy = dt
-    }
-    (ax, ay, bx, by, cx, cy, dx, dy)
-}
-
-fn enigma_render_group64(fe: FastEnigma, xs: [i32; 64], ys: [i32; 64], cnt: u64, mut st: [f64; 64], mut out: [f32], off: u64) {
-    if !fe.mod_pure_add || fe.split == 0u64 {
-        let xs1: [i32; 32] = [xs[0], xs[1], xs[2], xs[3], xs[4], xs[5], xs[6], xs[7], xs[8], xs[9], xs[10], xs[11], xs[12], xs[13], xs[14], xs[15], xs[16], xs[17], xs[18], xs[19], xs[20], xs[21], xs[22], xs[23], xs[24], xs[25], xs[26], xs[27], xs[28], xs[29], xs[30], xs[31]]
-        let ys1: [i32; 32] = [ys[0], ys[1], ys[2], ys[3], ys[4], ys[5], ys[6], ys[7], ys[8], ys[9], ys[10], ys[11], ys[12], ys[13], ys[14], ys[15], ys[16], ys[17], ys[18], ys[19], ys[20], ys[21], ys[22], ys[23], ys[24], ys[25], ys[26], ys[27], ys[28], ys[29], ys[30], ys[31]]
-        enigma_render_group32(fe, xs1, ys1, if cnt > 32u64 { 32u64 } else { cnt }, mut st, mut out, off)
-        if cnt > 32u64 {
-            let xs2: [i32; 32] = [xs[32], xs[33], xs[34], xs[35], xs[36], xs[37], xs[38], xs[39], xs[40], xs[41], xs[42], xs[43], xs[44], xs[45], xs[46], xs[47], xs[48], xs[49], xs[50], xs[51], xs[52], xs[53], xs[54], xs[55], xs[56], xs[57], xs[58], xs[59], xs[60], xs[61], xs[62], xs[63]]
-            let ys2: [i32; 32] = [ys[32], ys[33], ys[34], ys[35], ys[36], ys[37], ys[38], ys[39], ys[40], ys[41], ys[42], ys[43], ys[44], ys[45], ys[46], ys[47], ys[48], ys[49], ys[50], ys[51], ys[52], ys[53], ys[54], ys[55], ys[56], ys[57], ys[58], ys[59], ys[60], ys[61], ys[62], ys[63]]
-            enigma_render_group32(fe, xs2, ys2, cnt - 32u64, mut st, mut out, off + 32u64 * 3u64)
-        }
-        return
-    }
-    let a0: [i32; 8] = [xs[0], xs[1], xs[2], xs[3], xs[4], xs[5], xs[6], xs[7]]
-    let a1: [i32; 8] = [xs[8], xs[9], xs[10], xs[11], xs[12], xs[13], xs[14], xs[15]]
-    let a2: [i32; 8] = [xs[16], xs[17], xs[18], xs[19], xs[20], xs[21], xs[22], xs[23]]
-    let a3: [i32; 8] = [xs[24], xs[25], xs[26], xs[27], xs[28], xs[29], xs[30], xs[31]]
-    let a4: [i32; 8] = [xs[32], xs[33], xs[34], xs[35], xs[36], xs[37], xs[38], xs[39]]
-    let a5: [i32; 8] = [xs[40], xs[41], xs[42], xs[43], xs[44], xs[45], xs[46], xs[47]]
-    let a6: [i32; 8] = [xs[48], xs[49], xs[50], xs[51], xs[52], xs[53], xs[54], xs[55]]
-    let a7: [i32; 8] = [xs[56], xs[57], xs[58], xs[59], xs[60], xs[61], xs[62], xs[63]]
-    let b0: [i32; 8] = [ys[0], ys[1], ys[2], ys[3], ys[4], ys[5], ys[6], ys[7]]
-    let b1: [i32; 8] = [ys[8], ys[9], ys[10], ys[11], ys[12], ys[13], ys[14], ys[15]]
-    let b2: [i32; 8] = [ys[16], ys[17], ys[18], ys[19], ys[20], ys[21], ys[22], ys[23]]
-    let b3: [i32; 8] = [ys[24], ys[25], ys[26], ys[27], ys[28], ys[29], ys[30], ys[31]]
-    let b4: [i32; 8] = [ys[32], ys[33], ys[34], ys[35], ys[36], ys[37], ys[38], ys[39]]
-    let b5: [i32; 8] = [ys[40], ys[41], ys[42], ys[43], ys[44], ys[45], ys[46], ys[47]]
-    let b6: [i32; 8] = [ys[48], ys[49], ys[50], ys[51], ys[52], ys[53], ys[54], ys[55]]
-    let b7: [i32; 8] = [ys[56], ys[57], ys[58], ys[59], ys[60], ys[61], ys[62], ys[63]]
-    let (p0x, p0y, p1x, p1y, p2x, p2y, p3x, p3y) = enigma_run_vec_quad_f32(fe.rounds.view_of(), 0u64, fe.split,
-        std.simd.i32x8.from_array(a0), std.simd.i32x8.from_array(b0),
-        std.simd.i32x8.from_array(a1), std.simd.i32x8.from_array(b1),
-        std.simd.i32x8.from_array(a2), std.simd.i32x8.from_array(b2),
-        std.simd.i32x8.from_array(a3), std.simd.i32x8.from_array(b3))
-    let (p4x, p4y, p5x, p5y, p6x, p6y, p7x, p7y) = enigma_run_vec_quad_f32(fe.rounds.view_of(), 0u64, fe.split,
-        std.simd.i32x8.from_array(a4), std.simd.i32x8.from_array(b4),
-        std.simd.i32x8.from_array(a5), std.simd.i32x8.from_array(b5),
-        std.simd.i32x8.from_array(a6), std.simd.i32x8.from_array(b6),
-        std.simd.i32x8.from_array(a7), std.simd.i32x8.from_array(b7))
-    let s0x: [i16; 16] = [0i16; 16]; let s0y: [i16; 16] = [0i16; 16]
-    let s1x: [i16; 16] = [0i16; 16]; let s1y: [i16; 16] = [0i16; 16]
-    let s2x: [i16; 16] = [0i16; 16]; let s2y: [i16; 16] = [0i16; 16]
-    let s3x: [i16; 16] = [0i16; 16]; let s3y: [i16; 16] = [0i16; 16]
-    for lane in 0..8u64 {
-        s0x[lane] = std.simd.i32x8.lane(p0x, lane).to_i16()
-        s0y[lane] = std.simd.i32x8.lane(p0y, lane).to_i16()
-        s0x[lane + 8u64] = std.simd.i32x8.lane(p1x, lane).to_i16()
-        s0y[lane + 8u64] = std.simd.i32x8.lane(p1y, lane).to_i16()
-        s1x[lane] = std.simd.i32x8.lane(p2x, lane).to_i16()
-        s1y[lane] = std.simd.i32x8.lane(p2y, lane).to_i16()
-        s1x[lane + 8u64] = std.simd.i32x8.lane(p3x, lane).to_i16()
-        s1y[lane + 8u64] = std.simd.i32x8.lane(p3y, lane).to_i16()
-        s2x[lane] = std.simd.i32x8.lane(p4x, lane).to_i16()
-        s2y[lane] = std.simd.i32x8.lane(p4y, lane).to_i16()
-        s2x[lane + 8u64] = std.simd.i32x8.lane(p5x, lane).to_i16()
-        s2y[lane + 8u64] = std.simd.i32x8.lane(p5y, lane).to_i16()
-        s3x[lane] = std.simd.i32x8.lane(p6x, lane).to_i16()
-        s3y[lane] = std.simd.i32x8.lane(p6y, lane).to_i16()
-        s3x[lane + 8u64] = std.simd.i32x8.lane(p7x, lane).to_i16()
-        s3y[lane + 8u64] = std.simd.i32x8.lane(p7y, lane).to_i16()
-    }
-    let (q0x, q0y, q1x, q1y, q2x, q2y, q3x, q3y) = enigma_run_vec16_quad(fe.rounds.view_of(), fe.split,
-        std.simd.i16x16.from_array(s0x), std.simd.i16x16.from_array(s0y),
-        std.simd.i16x16.from_array(s1x), std.simd.i16x16.from_array(s1y),
-        std.simd.i16x16.from_array(s2x), std.simd.i16x16.from_array(s2y),
-        std.simd.i16x16.from_array(s3x), std.simd.i16x16.from_array(s3y))
-    for lane in 0..cnt {
-        if lane < 16u64 {
-            st[0] = std.simd.i16x16.lane(q0x, lane).to_i32().to_f64()
-            st[1] = std.simd.i16x16.lane(q0y, lane).to_i32().to_f64()
-        } else if lane < 32u64 {
-            st[0] = std.simd.i16x16.lane(q1x, lane - 16u64).to_i32().to_f64()
-            st[1] = std.simd.i16x16.lane(q1y, lane - 16u64).to_i32().to_f64()
-        } else if lane < 48u64 {
-            st[0] = std.simd.i16x16.lane(q2x, lane - 32u64).to_i32().to_f64()
-            st[1] = std.simd.i16x16.lane(q2y, lane - 32u64).to_i32().to_f64()
-        } else {
-            st[0] = std.simd.i16x16.lane(q3x, lane - 48u64).to_i32().to_f64()
-            st[1] = std.simd.i16x16.lane(q3y, lane - 48u64).to_i32().to_f64()
-        }
-        let sp = ps_exec_ops(fe.tail_ops.view_of(), mut st, 2u64) ?? 0u64
-        let di = off + lane * 3u64
-        if sp == 3u64 {
-            out[di] = clamp01(st[0]).to_f32()
-            out[di + 1u64] = clamp01(st[1]).to_f32()
-            out[di + 2u64] = clamp01(st[2]).to_f32()
-        } else {
-            out[di] = 0.0f32
-            out[di + 1u64] = 0.0f32
-            out[di + 2u64] = 0.0f32
-        }
-    }
-}
-
-fn enigma_render_group32(fe: FastEnigma, xs: [i32; 32], ys: [i32; 32], cnt: u64, mut st: [f64; 64], mut out: [f32], off: u64) {
-    let ax: [i32; 8] = [xs[0], xs[1], xs[2], xs[3], xs[4], xs[5], xs[6], xs[7]]
-    let bx: [i32; 8] = [xs[8], xs[9], xs[10], xs[11], xs[12], xs[13], xs[14], xs[15]]
-    let cx: [i32; 8] = [xs[16], xs[17], xs[18], xs[19], xs[20], xs[21], xs[22], xs[23]]
-    let dx: [i32; 8] = [xs[24], xs[25], xs[26], xs[27], xs[28], xs[29], xs[30], xs[31]]
-    let ay: [i32; 8] = [ys[0], ys[1], ys[2], ys[3], ys[4], ys[5], ys[6], ys[7]]
-    let by: [i32; 8] = [ys[8], ys[9], ys[10], ys[11], ys[12], ys[13], ys[14], ys[15]]
-    let cy: [i32; 8] = [ys[16], ys[17], ys[18], ys[19], ys[20], ys[21], ys[22], ys[23]]
-    let dy: [i32; 8] = [ys[24], ys[25], ys[26], ys[27], ys[28], ys[29], ys[30], ys[31]]
-    let (pax, pay, pbx, pby, pcx, pcy, pdx, pdy) = if fe.mod_pure_add && fe.split > 0u64 {
-        enigma_run_vec_quad_f32(fe.rounds.view_of(), 0u64, fe.split,
-            std.simd.i32x8.from_array(ax), std.simd.i32x8.from_array(ay),
-            std.simd.i32x8.from_array(bx), std.simd.i32x8.from_array(by),
-            std.simd.i32x8.from_array(cx), std.simd.i32x8.from_array(cy),
-            std.simd.i32x8.from_array(dx), std.simd.i32x8.from_array(dy))
-    } else {
-        enigma_run_vec_quad(fe.rounds.view_of(), 0u64, fe.split,
-            std.simd.i32x8.from_array(ax), std.simd.i32x8.from_array(ay),
-            std.simd.i32x8.from_array(bx), std.simd.i32x8.from_array(by),
-            std.simd.i32x8.from_array(cx), std.simd.i32x8.from_array(cy),
-            std.simd.i32x8.from_array(dx), std.simd.i32x8.from_array(dy))
-    }
-    let s0x: [i16; 16] = [0i16; 16]; let s0y: [i16; 16] = [0i16; 16]
-    let s1x: [i16; 16] = [0i16; 16]; let s1y: [i16; 16] = [0i16; 16]
-    for lane in 0..8u64 {
-        s0x[lane] = std.simd.i32x8.lane(pax, lane).to_i16()
-        s0y[lane] = std.simd.i32x8.lane(pay, lane).to_i16()
-        s0x[lane + 8u64] = std.simd.i32x8.lane(pbx, lane).to_i16()
-        s0y[lane + 8u64] = std.simd.i32x8.lane(pby, lane).to_i16()
-        s1x[lane] = std.simd.i32x8.lane(pcx, lane).to_i16()
-        s1y[lane] = std.simd.i32x8.lane(pcy, lane).to_i16()
-        s1x[lane + 8u64] = std.simd.i32x8.lane(pdx, lane).to_i16()
-        s1y[lane + 8u64] = std.simd.i32x8.lane(pdy, lane).to_i16()
-    }
-    let (q0x, q0y, q1x, q1y) = enigma_run_vec16_pair(fe.rounds.view_of(), fe.split,
-        std.simd.i16x16.from_array(s0x), std.simd.i16x16.from_array(s0y),
-        std.simd.i16x16.from_array(s1x), std.simd.i16x16.from_array(s1y))
-    for lane in 0..cnt {
-        if lane < 16u64 {
-            st[0] = std.simd.i16x16.lane(q0x, lane).to_i32().to_f64()
-            st[1] = std.simd.i16x16.lane(q0y, lane).to_i32().to_f64()
-        } else {
-            st[0] = std.simd.i16x16.lane(q1x, lane - 16u64).to_i32().to_f64()
-            st[1] = std.simd.i16x16.lane(q1y, lane - 16u64).to_i32().to_f64()
-        }
-        let sp = ps_exec_ops(fe.tail_ops.view_of(), mut st, 2u64) ?? 0u64
-        let di = off + lane * 3u64
-        if sp == 3u64 {
-            out[di] = clamp01(st[0]).to_f32()
-            out[di + 1u64] = clamp01(st[1]).to_f32()
-            out[di + 2u64] = clamp01(st[2]).to_f32()
-        } else {
-            out[di] = 0.0f32
-            out[di + 1u64] = 0.0f32
-            out[di + 2u64] = 0.0f32
-        }
-    }
-}
-
-fn enigma_fill_row32(fe: FastEnigma, inv: Matrix, inv_s: Matrix, x0: i64, y0: i64,
-    mut out: [f32], row: u64, bw: u64, row_len: u64) {
-    let st: [f64; 64] = [0.0; 64]
-    let xs: [i32; 32] = [0i32; 32]
-    let ys: [i32; 32] = [0i32; 32]
-    let py = (y0 + row.to_i64()).to_f64() + 0.5
-    let col: u64 = 0u64
-    while col < bw {
-        let cnt = if bw - col >= 32u64 { 32u64 } else { bw - col }
-        for lane in 0..32u64 {
-            let lc = if lane < cnt { col + lane } else { col + cnt - 1u64 }
-            let px = (x0 + lc.to_i64()).to_f64() + 0.5
-            let (wx, wy) = inv.apply(px, py)
-            let (ux, uy) = inv_s.apply(wx, wy)
-            xs[lane] = std.f64.trunc(ux).to_i32()
-            ys[lane] = std.f64.trunc(uy).to_i32()
-        }
-        enigma_render_group32(fe, xs, ys, cnt, mut st, mut out, row * row_len + col * 3u64)
-        col += cnt
-    }
-}
-
-@inline
-fn fast_sin_deg8(x: simd<f32, 8>) -> simd<f32, 8> {
-    let qf = x * std.simd.f32x8.splat(1.0f32 / 360.0f32)
-    let qi = std.simd.f32x8.to_i32(qf)
-    let q = std.simd.i32x8.to_f32(qi)
-    let q2 = std.simd.f32x8.select(qf < q, q - std.simd.f32x8.splat(1.0f32), q)
-    let r = x - q2 * std.simd.f32x8.splat(360.0f32)
-    let a1 = std.simd.f32x8.splat(180.0f32) - r
-    let a2 = std.simd.f32x8.splat(-180.0f32) - r
-    let a = std.simd.f32x8.select(r > std.simd.f32x8.splat(90.0f32), a1,
-        std.simd.f32x8.select(r < std.simd.f32x8.splat(-90.0f32), a2, r))
-    let rd = a * std.simd.f32x8.splat(0.017453292519943295f32)
-    let x2 = rd * rd
-    let p = std.simd.f32x8.splat(2.7557319e-6f32) + x2 * std.simd.f32x8.splat(-2.5052108e-8f32)
-    let p2 = std.simd.f32x8.splat(-1.9841270e-4f32) + x2 * p
-    let p3 = std.simd.f32x8.splat(8.3333333e-3f32) + x2 * p2
-    let p4 = std.simd.f32x8.splat(-1.6666667e-1f32) + x2 * p3
-    rd * (std.simd.f32x8.splat(1.0f32) + x2 * p4)
-}
-
-@overflow(wrap)
-fn fast_map_eval8(fm: FastMap, ux: simd<f32, 8>, uy: simd<f32, 8>, mut st: [f64; 64], mut dst: [f32], off: u64) {
-    let zx = std.simd.f32x8.splat(0.0f32)
-    let zy = std.simd.f32x8.splat(0.0f32)
-    let n = std.simd.i32x8.splat(0i32)
-    let ones = std.simd.i32x8.splat(1i32)
-    let zeros_i = std.simd.i32x8.splat(0i32)
-    let active = std.simd.i32x8.splat(-1i32)
-    let four = std.simd.f32x8.splat(4.0f32)
-    let kind = fm.map_kind
-    let mk = fm.map_k * 1.0
-    let mkv = std.simd.f32x8.splat(mk.to_f32())
-    let m2 = std.simd.f32x8.splat(2.0f32)
-    let trap = fm.trap
-    let trap_from = fm.trap_from
-    let tk = std.simd.f32x8.splat((fm.trap_k * 1.0).to_f32())
-    let tu = std.simd.f32x8.splat(fm.trap_u.to_f32())
-    let i: u64 = 0u64
-    let iters = fm.iters
-    let iters_i32 = iters.to_i32()
-    let mut_zx = zx
-    let mut_zy = zy
-    let mut_n = n
-    let mut_active = active
-    while i < iters {
-        let mag = mut_zx * mut_zx + mut_zy * mut_zy
-        let alive_mask = std.simd.i32x8.select(mag < four, mut_active, zeros_i)
-        let alive_bool = (alive_mask & ones) > zeros_i
-        if !std.simd.boolx8.any(alive_bool) { break }
-        let nx0 = std.simd.f32x8.select(alive_bool,
-            if kind == 2u8 { std.simd.f32x8.abs(mut_zx * mut_zx - mut_zy * mut_zy) } else { mut_zx * mut_zx - mut_zy * mut_zy } + ux,
-            mut_zx)
-        let nybase = if kind == 0u8 { m2 * mut_zx * mut_zy }
-            else if kind == 1u8 { std.simd.f32x8.abs(mkv * mut_zx * mut_zy) }
-            else if kind == 2u8 { mkv * mut_zx * mut_zy }
-            else { mkv * mut_zx * std.simd.f32x8.abs(mut_zy) }
-        let ny0 = std.simd.f32x8.select(alive_bool, nybase + uy, mut_zy)
-        let mut_n2 = std.simd.i32x8.select(alive_bool, mut_n + ones, mut_n)
-        let mut_alive2 = alive_mask
-        if trap && i >= trap_from {
-            let s1 = fast_sin_deg8(nx0 * tk)
-            let s2 = fast_sin_deg8(ny0 * tk)
-            let hit = (s1 * s2) > tu
-            mut_alive2 = std.simd.i32x8.select(hit, zeros_i, alive_mask)
-        }
-        // Fixed-point shortcut: a lane that maps to itself stays fixed forever.
-        let fixed_mask = std.simd.i32x8.select(nx0 == mut_zx,
-            std.simd.i32x8.select(ny0 == mut_zy, mut_alive2, zeros_i), zeros_i)
-        let fixed_bool = (fixed_mask & ones) > zeros_i
-        if std.simd.boolx8.any(fixed_bool) {
-            let n_final = if trap && i < trap_from {
-                let fs1 = fast_sin_deg8(nx0 * tk)
-                let fs2 = fast_sin_deg8(ny0 * tk)
-                let fh = (fs1 * fs2) > tu
-                std.simd.i32x8.select(fh, std.simd.i32x8.splat((trap_from + 1u64).to_i32()), std.simd.i32x8.splat(iters_i32))
-            } else {
-                std.simd.i32x8.splat(iters_i32)
-            }
-            mut_n2 = std.simd.i32x8.select(fixed_bool, n_final, mut_n2)
-            mut_alive2 = std.simd.i32x8.select(fixed_bool, zeros_i, mut_alive2)
-        }
-        mut_zx = nx0
-        mut_zy = ny0
-        mut_n = mut_n2
-        mut_active = mut_alive2
-        i += 1u64
-    }
-    let na: [i32; 8] = std.simd.i32x8.to_array(mut_n)
-    for k in 0..8u64 {
-        let nv = na[k]
-        let col = if nv >= iters_i32 { Color.new(0.0, 0.0, 0.0) } else { fast_map_palette(fm, nv.to_u64(), mut st) }
-        let di = off + k * 3u64
-        dst[di] = col.r.to_f32()
-        dst[di + 1u64] = col.g.to_f32()
-        dst[di + 2u64] = col.b.to_f32()
-    }
-}
-
-fn fast_trap_hit4(zx: simd<f64, 4>, zy: simd<f64, 4>, tk: f64, tu: f64, lim: f64) -> simd<bool, 4> {
-    let x = zx * std.simd.f64x4.splat(tk)
-    let y = zy * std.simd.f64x4.splat(tk)
-    let magic = std.simd.f64x4.splat(6755399441055744.0)
-    let vx = x * std.simd.f64x4.splat(1.0 / 360.0) + std.simd.f64x4.splat(0.5)
-    let qx = (vx + magic) - magic
-    let rx = x - qx * std.simd.f64x4.splat(360.0)
-    let vy = y * std.simd.f64x4.splat(1.0 / 360.0) + std.simd.f64x4.splat(0.5)
-    let qy = (vy + magic) - magic
-    let ry = y - qy * std.simd.f64x4.splat(360.0)
-    let p90 = std.simd.f64x4.splat(90.0)
-    let p180 = std.simd.f64x4.splat(180.0)
-    let m180 = std.simd.f64x4.splat(-180.0)
-    let ax = std.simd.f64x4.select(rx > p90, p180 - rx, std.simd.f64x4.select(rx < m180, m180 - rx, rx))
-    let ay = std.simd.f64x4.select(ry > p90, p180 - ry, std.simd.f64x4.select(ry < m180, m180 - ry, ry))
-    let dx = std.simd.f64x4.abs(std.simd.f64x4.abs(ax) - p90)
-    let dy = std.simd.f64x4.abs(std.simd.f64x4.abs(ay) - p90)
-    let limv = std.simd.f64x4.splat(lim)
-    let cand = (dx < limv) & (dy < limv)
-    if !std.simd.boolx4.any(cand) { return std.simd.boolx4.splat(false) }
-    let prod = fast_sin_deg4(x) * fast_sin_deg4(y)
-    (prod > std.simd.f64x4.splat(tu)) & cand
-}
-
-@inline
-fn fast_sin_deg4(x: simd<f64, 4>) -> simd<f64, 4> {
-    let magic = std.simd.f64x4.splat(6755399441055744.0)
-    let v = x * std.simd.f64x4.splat(1.0 / 360.0) + std.simd.f64x4.splat(0.5)
-    let q = (v + magic) - magic
-    let r = x - q * std.simd.f64x4.splat(360.0)
-    let r90 = std.simd.f64x4.splat(90.0)
-    let rm90 = std.simd.f64x4.splat(-90.0)
-    let a = std.simd.f64x4.select(r > r90,
-        std.simd.f64x4.splat(180.0) - r,
-        std.simd.f64x4.select(r < rm90, std.simd.f64x4.splat(-180.0) - r, r))
-    let rd = a * std.simd.f64x4.splat(std.f64.PI / 180.0)
-    let x2 = rd * rd
-    let p = std.simd.f64x4.splat(2.7557319223985893e-6)
-        + x2 * std.simd.f64x4.splat(-2.505210838544172e-8)
-    let p2 = std.simd.f64x4.splat(-1.984126984126984e-4) + x2 * p
-    let p3 = std.simd.f64x4.splat(8.333333333333333e-3) + x2 * p2
-    let p4 = std.simd.f64x4.splat(-1.6666666666666666e-1) + x2 * p3
-    rd * (std.simd.f64x4.splat(1.0) + x2 * p4)
-}
-
-fn fast_map_eval4_k3(fm: FastMap, ux: [f64; 4], uy: [f64; 4], mut st: [f64; 64], mut dst: [f32], off: u64) {
-    let uxv = std.simd.f64x4.from_array(ux)
-    let uyv = std.simd.f64x4.from_array(uy)
-    let mut_zx = std.simd.f64x4.splat(0.0)
-    let mut_zy = std.simd.f64x4.splat(0.0)
-    let ns = std.simd.i32x4.splat(0i32)
-    let one = std.simd.i32x4.splat(1i32)
-    let zero_i = std.simd.i32x4.splat(0i32)
-    let forced: [i32; 4] = [-1i32; 4]
-    let four = std.simd.f64x4.splat(4.0)
-    let kk = std.simd.f64x4.splat(fm.map_k)
-    let iters = fm.iters
-    let trap = fm.trap
-    let trap_from = fm.trap_from
-    let trap_k = fm.trap_k
-    let trap_u = fm.trap_u
-    let alive = std.simd.boolx4.splat(true)
-    let i: u64 = 0u64
-    while i < iters && std.simd.boolx4.any(alive) {
-        let zx = mut_zx
-        let zy = mut_zy
-        let mag = zx * zx + zy * zy
-        let active = alive & (mag < four)
-        let am = std.simd.boolx4.bitmask(active)
-        if am == 0u32 { alive = active; break }
-        let q = zx * zx - zy * zy
-        let nzx = q + uxv
-        let nzy = zx * std.simd.f64x4.abs(zy) * kk + uyv
-        let nsv = ns + std.simd.i32x4.select(active, one, zero_i)
-        let fixed = active & (nzx == zx) & (nzy == zy)
-        let fmask = std.simd.boolx4.bitmask(fixed)
-        let keep = active
-        if trap && i >= trap_from {
-            let txv = nzx * std.simd.f64x4.splat(trap_k)
-            let tyv = nzy * std.simd.f64x4.splat(trap_k)
-            let prod = fast_sin_deg4(txv) * fast_sin_deg4(tyv)
-            let hit = active & (prod > std.simd.f64x4.splat(trap_u))
-            let hm = std.simd.boolx4.bitmask(hit)
-            if hm == 0u32 && fmask == 0u32 {
-                mut_zx = nzx
-                mut_zy = nzy
-                ns = nsv
-                alive = active
-            } else {
-                let ka: [bool; 4] = [false; 4]
-                let nsa: [i32; 4] = std.simd.i32x4.to_array(nsv)
-                for l in 0..4u64 {
-                    if (am & (1u32 << l.to_u32())) != 0u32 {
-                        if (hm & (1u32 << l.to_u32())) != 0u32 {
-                            forced[l] = nsa[l]
-                        } else if (fmask & (1u32 << l.to_u32())) != 0u32 {
-                            forced[l] = -2i32
-                        } else {
-                            ka[l] = true
-                        }
-                    }
-                }
-                let keep2 = std.simd.boolx4.from_array(ka)
-                mut_zx = std.simd.f64x4.select(keep2, nzx, zx)
-                mut_zy = std.simd.f64x4.select(keep2, nzy, zy)
-                ns = nsv
-                alive = keep2
-            }
-        } else if fmask != 0u32 {
-            let ka: [bool; 4] = [false; 4]
-            let nsa: [i32; 4] = std.simd.i32x4.to_array(nsv)
-            let nzxa = std.simd.f64x4.to_array(nzx)
-            let nzya = std.simd.f64x4.to_array(nzy)
-            for l in 0..4u64 {
-                if (am & (1u32 << l.to_u32())) != 0u32 {
-                    ka[l] = true
-                    if (fmask & (1u32 << l.to_u32())) != 0u32 {
-                        if trap && i < trap_from {
-                            let s1 = fast_sin_deg(nzxa[l] * trap_k)
-                            let s2 = fast_sin_deg(nzya[l] * trap_k)
-                            if s1 * s2 > trap_u {
-                                forced[l] = (trap_from + 1u64).to_i32()
-                            } else {
-                                forced[l] = -2i32
-                            }
-                        } else {
-                            forced[l] = -2i32
-                        }
-                        ka[l] = false
-                    }
-                }
-            }
-            let keep2 = std.simd.boolx4.from_array(ka)
-            mut_zx = std.simd.f64x4.select(keep2, nzx, zx)
-            mut_zy = std.simd.f64x4.select(keep2, nzy, zy)
-            ns = nsv
-            alive = keep2
-            let _ = nsa
-        } else {
-            mut_zx = std.simd.f64x4.select(keep, nzx, zx)
-            mut_zy = std.simd.f64x4.select(keep, nzy, zy)
-            ns = nsv
-            alive = keep
-        }
-        i += 1u64
-    }
-    let nsa: [i32; 4] = std.simd.i32x4.to_array(ns)
-    for l in 0..4u64 {
-        let f = forced[l]
-        let col = if f == -2i32 {
-            Color.new(0.0, 0.0, 0.0)
-        } else if f >= 0i32 {
-            fast_map_palette(fm, f.to_u64(), mut st)
-        } else {
-            fast_map_palette(fm, nsa[l].to_u64(), mut st)
-        }
-        let di = off + l * 3u64
-        dst[di] = col.r.to_f32()
-        dst[di + 1u64] = col.g.to_f32()
-        dst[di + 2u64] = col.b.to_f32()
-    }
-}
-
-fn fast_map_eval4_k2(fm: FastMap, ux: [f64; 4], uy: [f64; 4], mut st: [f64; 64], mut dst: [f32], off: u64) {
-    let uxv = std.simd.f64x4.from_array(ux)
-    let uyv = std.simd.f64x4.from_array(uy)
-    let mut_zx = std.simd.f64x4.splat(0.0)
-    let mut_zy = std.simd.f64x4.splat(0.0)
-    let ns = std.simd.i32x4.splat(0i32)
-    let one = std.simd.i32x4.splat(1i32)
-    let zero_i = std.simd.i32x4.splat(0i32)
-    let forced: [i32; 4] = [-1i32; 4]
-    let four = std.simd.f64x4.splat(4.0)
-    let kk = std.simd.f64x4.splat(fm.map_k)
-    let iters = fm.iters
-    let trap = fm.trap
-    let trap_from = fm.trap_from
-    let trap_k = fm.trap_k
-    let trap_u = fm.trap_u
-    let alive = std.simd.boolx4.splat(true)
-    let i: u64 = 0u64
-    while i < iters && std.simd.boolx4.any(alive) {
-        let zx = mut_zx
-        let zy = mut_zy
-        let mag = zx * zx + zy * zy
-        let active = alive & (mag < four)
-        let am = std.simd.boolx4.bitmask(active)
-        if am == 0u32 { alive = active; break }
-        let q = zx * zx - zy * zy
-        let nzx = std.simd.f64x4.abs(q) + uxv
-        let nzy = zx * zy * kk + uyv
-        let nsv = ns + std.simd.i32x4.select(active, one, zero_i)
-        let fixed = active & (nzx == zx) & (nzy == zy)
-        let fmask = std.simd.boolx4.bitmask(fixed)
-        let keep = active
-        if trap && i >= trap_from {
-            let txv = nzx * std.simd.f64x4.splat(trap_k)
-            let tyv = nzy * std.simd.f64x4.splat(trap_k)
-            let prod = fast_sin_deg4(txv) * fast_sin_deg4(tyv)
-            let hit = active & (prod > std.simd.f64x4.splat(trap_u))
-            let hm = std.simd.boolx4.bitmask(hit)
-            if hm == 0u32 && fmask == 0u32 {
-                mut_zx = nzx
-                mut_zy = nzy
-                ns = nsv
-                alive = active
-            } else {
-                let ka: [bool; 4] = [false; 4]
-                let nsa: [i32; 4] = std.simd.i32x4.to_array(nsv)
-                for l in 0..4u64 {
-                    if (am & (1u32 << l.to_u32())) != 0u32 {
-                        if (hm & (1u32 << l.to_u32())) != 0u32 {
-                            forced[l] = nsa[l]
-                        } else if (fmask & (1u32 << l.to_u32())) != 0u32 {
-                            forced[l] = -2i32
-                        } else {
-                            ka[l] = true
-                        }
-                    }
-                }
-                let keep2 = std.simd.boolx4.from_array(ka)
-                mut_zx = std.simd.f64x4.select(keep2, nzx, zx)
-                mut_zy = std.simd.f64x4.select(keep2, nzy, zy)
-                ns = nsv
-                alive = keep2
-            }
-        } else if fmask != 0u32 {
-            let ka: [bool; 4] = [false; 4]
-            let nsa: [i32; 4] = std.simd.i32x4.to_array(nsv)
-            let nzxa = std.simd.f64x4.to_array(nzx)
-            let nzya = std.simd.f64x4.to_array(nzy)
-            for l in 0..4u64 {
-                if (am & (1u32 << l.to_u32())) != 0u32 {
-                    ka[l] = true
-                    if (fmask & (1u32 << l.to_u32())) != 0u32 {
-                        if trap && i < trap_from {
-                            let s1 = fast_sin_deg(nzxa[l] * trap_k)
-                            let s2 = fast_sin_deg(nzya[l] * trap_k)
-                            if s1 * s2 > trap_u {
-                                forced[l] = (trap_from + 1u64).to_i32()
-                            } else {
-                                forced[l] = -2i32
-                            }
-                        } else {
-                            forced[l] = -2i32
-                        }
-                        ka[l] = false
-                    }
-                }
-            }
-            let keep2 = std.simd.boolx4.from_array(ka)
-            mut_zx = std.simd.f64x4.select(keep2, nzx, zx)
-            mut_zy = std.simd.f64x4.select(keep2, nzy, zy)
-            ns = nsv
-            alive = keep2
-            let _ = nsa
-        } else {
-            mut_zx = std.simd.f64x4.select(keep, nzx, zx)
-            mut_zy = std.simd.f64x4.select(keep, nzy, zy)
-            ns = nsv
-            alive = keep
-        }
-        i += 1u64
-    }
-    let nsa: [i32; 4] = std.simd.i32x4.to_array(ns)
-    for l in 0..4u64 {
-        let f = forced[l]
-        let col = if f == -2i32 {
-            Color.new(0.0, 0.0, 0.0)
-        } else if f >= 0i32 {
-            fast_map_palette(fm, f.to_u64(), mut st)
-        } else {
-            fast_map_palette(fm, nsa[l].to_u64(), mut st)
-        }
-        let di = off + l * 3u64
-        dst[di] = col.r.to_f32()
-        dst[di + 1u64] = col.g.to_f32()
-        dst[di + 2u64] = col.b.to_f32()
-    }
-}
-
-fn fast_map_eval4(fm: FastMap, ux: [f64; 4], uy: [f64; 4], mut st: [f64; 64], mut dst: [f32], off: u64) {
-    if fm.map_kind == 3u8 {
-        fast_map_eval4_k3(fm, ux, uy, mut st, mut dst, off)
-    } else if fm.map_kind == 2u8 {
-        fast_map_eval4_k2(fm, ux, uy, mut st, mut dst, off)
-    } else {
-        fast_map_eval4_k0(fm, ux, uy, mut st, mut dst, off)
-    }
-}
-
-fn fast_map_eval4_k0(fm: FastMap, ux: [f64; 4], uy: [f64; 4], mut st: [f64; 64], mut dst: [f32], off: u64) {
-    let uxv = std.simd.f64x4.from_array(ux)
-    let uyv = std.simd.f64x4.from_array(uy)
-    let mut_zx = std.simd.f64x4.splat(0.0)
-    let mut_zy = std.simd.f64x4.splat(0.0)
-    let ns: [u64; 4] = [0u64; 4]
-    let done: [bool; 4] = [false; 4]
-    let forced: [i64; 4] = [-1i64; 4]
-    let four = std.simd.f64x4.splat(4.0)
-    let two = std.simd.f64x4.splat(2.0)
-    let iters = fm.iters
-    let trap = fm.trap
-    let trap_from = fm.trap_from
-    let trap_k = fm.trap_k
-    let trap_u = fm.trap_u
-    let i: u64 = 0u64
-    while i < iters {
-        let mut_any = false
-        for k in 0..4u64 { if !done[k] { mut_any = true } }
-        if !mut_any { break }
-        let zx = mut_zx
-        let zy = mut_zy
-        let mag = zx * zx + zy * zy
-        let in_c0: [bool; 4] = std.simd.boolx4.to_array(mag < four)
-        let active: [bool; 4] = [false; 4]
-        let mut_has_active = false
-        for k in 0..4u64 {
-            if !done[k] {
-                if in_c0[k] {
-                    active[k] = true
-                    mut_has_active = true
-                } else {
-                    done[k] = true
-                }
-            }
-        }
-        if !mut_has_active { i += 1u64; continue }
-        let nzxv = zx * zx - zy * zy + uxv
-        let nzyv = zx * zy * two + uyv
-        let nzxa: [f64; 4] = std.simd.f64x4.to_array(nzxv)
-        let nzya: [f64; 4] = std.simd.f64x4.to_array(nzyv)
-        let zxa: [f64; 4] = std.simd.f64x4.to_array(zx)
-        let zya: [f64; 4] = std.simd.f64x4.to_array(zy)
-        let fixed: [bool; 4] = [false; 4]
-        let sel_act: [bool; 4] = active
-        let act_mask: simd<bool, 4> = std.simd.boolx4.from_array(sel_act)
-        for k in 0..4u64 {
-            if active[k] {
-                ns[k] += 1u64
-                fixed[k] = nzxa[k] == zxa[k] && nzya[k] == zya[k]
-            }
-        }
-        let fu = std.simd.f64x4.select(act_mask, nzxv, zx)
-        let fv = std.simd.f64x4.select(act_mask, nzyv, zy)
-        let new_zxa: [f64; 4] = std.simd.f64x4.to_array(fu)
-        let new_zya: [f64; 4] = std.simd.f64x4.to_array(fv)
-        // trap after trap_from
-        if trap && i >= trap_from {
-            let txv = fu * std.simd.f64x4.splat(trap_k)
-            let tyv = fv * std.simd.f64x4.splat(trap_k)
-            let s1 = std.simd.f64x4.to_array(fast_sin_deg4(txv))
-            let s2 = std.simd.f64x4.to_array(fast_sin_deg4(tyv))
-            for k in 0..4u64 {
-                if active[k] && s1[k] * s2[k] > trap_u {
-                    forced[k] = ns[k].to_i64()
-                    done[k] = true
-                    active[k] = false
-                }
-            }
-        }
-        // fixed-point shortcut for remaining active lanes
-        for k in 0..4u64 {
-            if active[k] && fixed[k] {
-                if trap && i < trap_from {
-                    let s1 = fast_sin_deg(new_zxa[k] * trap_k)
-                    let s2 = fast_sin_deg(new_zya[k] * trap_k)
-                    if s1 * s2 > trap_u {
-                        forced[k] = (trap_from + 1u64).to_i64()
-                    } else {
-                        forced[k] = -2i64
-                    }
-                } else {
-                    forced[k] = -2i64
-                }
-                done[k] = true
-                active[k] = false
-            }
-        }
-        let act2 = std.simd.boolx4.from_array(active)
-        mut_zx = std.simd.f64x4.select(act2, nzxv, zx)
-        mut_zy = std.simd.f64x4.select(act2, nzyv, zy)
-        i += 1u64
-    }
-    let zx_fin: [f64; 4] = std.simd.f64x4.to_array(mut_zx)
-    let zy_fin: [f64; 4] = std.simd.f64x4.to_array(mut_zy)
-    let _ = zx_fin; let _ = zy_fin
-    for k in 0..4u64 {
-        let f = forced[k]
-        let col = if f == -2i64 {
-            Color.new(0.0, 0.0, 0.0)
-        } else if f >= 0i64 {
-            fast_map_palette(fm, f.to_u64(), mut st)
-        } else {
-            fast_map_palette(fm, ns[k], mut st)
-        }
-        let di = off + k * 3u64
-        dst[di] = col.r.to_f32()
-        dst[di + 1u64] = col.g.to_f32()
-        dst[di + 2u64] = col.b.to_f32()
-    }
-}

@@ -63,7 +63,48 @@ fn read_num_array(data: [u8], mut doc: pdf.Doc, id: pdf.ObjId) -> Vec<f64> fails
     out
 }
 
-fn parse_ps_tokens(src: [u8], mut pos: u64, mut procs: Vec<Vec<PsOp>>, stop_brace: bool, mut out: Vec<PsOp>) fails { Error } {
+/// Machine-written programs repeat the same few texts thousands of times. The text between two braces is
+/// parsed once and its operators copied from then on; equal procedures share one entry.
+struct PsRuns {
+    ids: Map<Vec<u8>, u64>,
+    ops: Vec<Vec<PsOp>>,
+    /// Procedure made of just that text, or `PS_NO_PROC`.
+    proc_of: Vec<u64>,
+    misses: u64,
+}
+
+const PS_NO_PROC: u64 = 0xffff_ffff_ffff_ffffu64
+const PS_MAX_RUNS: u64 = 4096u64
+/// Longest text kept, in bytes.
+const PS_MAX_RUN: u64 = 512u64
+
+fn PsRuns.new() -> PsRuns { PsRuns { ids: Map.new(), ops: [], proc_of: [], misses: 0u64 } }
+
+/// The run of text at `pos`, up to `end`: its number, or none when it is not worth keeping. Every operator
+/// of a kept run but a number or a brace carries the run's number plus one in `idx`.
+fn PsRuns.at(mut runs: PsRuns, src: [u8], pos: u64, end: u64) -> Option<u64> fails { Error } {
+    if end - pos < 4u64 || end - pos > PS_MAX_RUN || runs.misses > PS_MAX_RUNS { return .None }
+    let text = src[pos..end]
+    if std.Map.index_of_slice_opt(runs.ids, text) is .Some(at) { return .Some(at) }
+    runs.misses += 1u64
+    if runs.ops.len() >= PS_MAX_RUNS || std.bytes.find_byte2(text, 0u64, text.len(), '%', '(') < text.len() { return .None }
+    let ops: Vec<PsOp> = Vec.with_capacity(16)
+    let procs: Vec<Vec<PsOp>> = []
+    let none = PsRuns.new()
+    none.misses = PS_MAX_RUNS + 1u64
+    let p = 0u64
+    parse_ps_tokens(text, mut p, mut procs, false, mut ops, mut none)?
+    let id = runs.ops.len()
+    for i in 0..ops.len() {
+        if ops[i].op != 0u8 { ops[i].idx = id + 1u64 }
+    }
+    runs.ids.insert(text.to_vec(), id)
+    runs.ops.push(move ops)
+    runs.proc_of.push(PS_NO_PROC)
+    .Some(id)
+}
+
+fn parse_ps_tokens(src: [u8], mut pos: u64, mut procs: Vec<Vec<PsOp>>, stop_brace: bool, mut out: Vec<PsOp>, mut runs: PsRuns) fails { Error } {
     let n = src.len()
     while pos < n {
         // skip whitespace and comments
@@ -86,8 +127,21 @@ fn parse_ps_tokens(src: [u8], mut pos: u64, mut procs: Vec<Vec<PsOp>>, stop_brac
         }
         if b == '{' {
             pos += 1u64
+            let reach = std.num.min<u64>(n, pos + PS_MAX_RUN + 1u64)
+            let close = std.bytes.find_byte2(src, pos, reach, '{', '}')
+            if close < reach && src[close] == '}' {
+                if PsRuns.at(mut runs, src, pos, close)? is .Some(id) {
+                    if runs.proc_of[id] == PS_NO_PROC {
+                        runs.proc_of[id] = procs.len()
+                        procs.push(runs.ops[id].clone())
+                    }
+                    out.push(PsOp { op: 200u8, num: 0.0, idx: runs.proc_of[id] })
+                    pos = close + 1u64
+                    continue
+                }
+            }
             let inner: Vec<PsOp> = Vec.with_capacity(4)
-            parse_ps_tokens(src, mut pos, mut procs, true, mut inner)?
+            parse_ps_tokens(src, mut pos, mut procs, true, mut inner, mut runs)?
             let idx = procs.len()
             procs.push(inner)
             out.push(PsOp { op: 200u8, num: 0.0, idx: idx })
@@ -116,6 +170,16 @@ fn parse_ps_tokens(src: [u8], mut pos: u64, mut procs: Vec<Vec<PsOp>>, stop_brac
             pos += 1u64
             out.push(PsOp { op: 202u8, num: 0.0, idx: 0u64 })
             continue
+        }
+        if runs.misses <= PS_MAX_RUNS {
+            // The search is bounded, or a long program without braces would be scanned once per token.
+            let reach = std.num.min<u64>(n, pos + PS_MAX_RUN + 1u64)
+            let end = std.bytes.find_byte2(src, pos, reach, '{', '}')
+            if PsRuns.at(mut runs, src, pos, end)? is .Some(id) {
+                for op in runs.ops[id] { out.push(op) }
+                pos = end
+                continue
+            }
         }
         // token until whitespace or delimiter
         let start = pos
@@ -214,8 +278,21 @@ fn ps_pop_item(mut st: Vec<PsItem>) -> PsItem {
     it
 }
 
-fn ps_run(prog: PsProg, ops: [PsOp], mut st: Vec<PsItem>) {
+/// `bitshift`: to the left when `by` is positive; all the bits may go.
+fn ps_shift(a: i64, by: i64) -> i64 {
+    if by >= 64i64 { return 0i64 }
+    if by <= -64i64 { return if a < 0i64 { -1i64 } else { 0i64 } }
+    if by >= 0i64 { a << by } else { a >> (-by) }
+}
+
+/// Room on the operand stack. The specification asks for 100 (ISO 32000-1, annex C); without an end, a damaged
+/// program would fill the memory once per pixel.
+const PS_MAX_STACK: u64 = 1_000u64
+
+/// Runs `ops`. False when the stack overflows.
+fn ps_run(prog: PsProg, ops: [PsOp], mut st: Vec<PsItem>) -> bool {
     for op in ops {
+        if st.len() > PS_MAX_STACK { return false }
         let code = op.op
         if code == 0u8 {
             ps_push_num(mut st, op.num)
@@ -293,7 +370,7 @@ fn ps_run(prog: PsProg, ops: [PsOp], mut st: Vec<PsItem>) {
             let cond = ps_pop_num(mut st)
             if !proc.is_num && cond != 0.0 && proc.idx < prog.procs.len() {
                 let blk = prog.procs[proc.idx]
-                ps_run(prog, blk.view_of(), mut st)
+                if !ps_run(prog, blk.view_of(), mut st) { return false }
             }
         } else if code == 16u8 {
             let p2 = ps_pop_item(mut st)
@@ -302,7 +379,7 @@ fn ps_run(prog: PsProg, ops: [PsOp], mut st: Vec<PsItem>) {
             let chosen = if cond != 0.0 { p1 } else { p2 }
             if !chosen.is_num && chosen.idx < prog.procs.len() {
                 let blk = prog.procs[chosen.idx]
-                ps_run(prog, blk.view_of(), mut st)
+                if !ps_run(prog, blk.view_of(), mut st) { return false }
             }
         } else if code == 17u8 {
             let b = ps_pop_num(mut st)
@@ -346,8 +423,7 @@ fn ps_run(prog: PsProg, ops: [PsOp], mut st: Vec<PsItem>) {
         } else if code == 27u8 {
             let sh = ps_pop_num(mut st).to_i64()
             let a = ps_pop_num(mut st).to_i64()
-            if sh >= 0i64 { ps_push_num(mut st, (a << sh).to_f64()) }
-            else { ps_push_num(mut st, (a >> (-sh)).to_f64()) }
+            ps_push_num(mut st, ps_shift(a, sh).to_f64())
         } else if code == 28u8 {
             ps_push_num(mut st, 1.0)
         } else if code == 29u8 {
@@ -406,9 +482,18 @@ fn ps_run(prog: PsProg, ops: [PsOp], mut st: Vec<PsItem>) {
             ps_push_num(mut st, std.f64.atan2(a, b) * 180.0 / std.f64.PI)
         }
     }
+    st.len() <= PS_MAX_STACK
 }
 
+/// Deepest nesting of stitching functions followed; a function can list itself in /Functions.
+priv const FUNC_MAX_DEPTH: u64 = 16u64
+
 pub fn parse_function(data: [u8], mut doc: pdf.Doc, id: pdf.ObjId) -> PdfFunc fails { Error } {
+    parse_function_at(data, mut doc, id, 0u64)?
+}
+
+fn parse_function_at(data: [u8], mut doc: pdf.Doc, id: pdf.ObjId, depth: u64) -> PdfFunc fails { Error } {
+    if depth > FUNC_MAX_DEPTH { fail .Bad { msg: "function nesting limit" } }
     let rid = resolve(data, mut doc, id)?
     let dict: pdf.ObjId = match pdf.arena_get(doc.arena, rid) {
         .Stream { dict, .. } => dict,
@@ -446,7 +531,7 @@ pub fn parse_function(data: [u8], mut doc: pdf.Doc, id: pdf.ObjId) -> PdfFunc fa
         if fns is .Some(v) {
             if as_array(data, mut doc, v)? is .Some(items) {
                 for it in items {
-                    f.funcs.push(parse_function(data, mut doc, it)?)
+                    f.funcs.push(parse_function_at(data, mut doc, it, depth + 1u64)?)
                 }
             }
         }
@@ -455,7 +540,8 @@ pub fn parse_function(data: [u8], mut doc: pdf.Doc, id: pdf.ObjId) -> PdfFunc fa
         let procs: Vec<Vec<PsOp>> = Vec.with_capacity(4)
         let ops: Vec<PsOp> = Vec.with_capacity(64)
         let pos: u64 = 0u64
-        parse_ps_tokens(bytes, mut pos, mut procs, false, mut ops)?
+        let runs = PsRuns.new()
+        parse_ps_tokens(bytes, mut pos, mut procs, false, mut ops, mut runs)?
         f.prog = PsProg { ops: ops, procs: procs }
         if f.prog.ops.len() == 1u64 && f.prog.ops[0].op == 200u8 {
             let idx = f.prog.ops[0].idx
@@ -614,8 +700,7 @@ fn eval_ps_simple_rgb(f: PdfFunc, input: [f64]) -> Option<Color> {
             else if code == 27u8 {
                 let sh = b.to_i64()
                 let av = a.to_i64()
-                if sh >= 0i64 { st[sp - 1u64] = (av << sh).to_f64() }
-                else { st[sp - 1u64] = (av >> (-sh)).to_f64() }
+                st[sp - 1u64] = ps_shift(av, sh).to_f64()
             }
         } else if code == 25u8 {
             if sp < 1u64 { return .None }
@@ -649,10 +734,10 @@ fn eval_ps_simple_rgb(f: PdfFunc, input: [f64]) -> Option<Color> {
     .Some(Color.new(r, g, b))
 }
 
-fn eval_ps(f: PdfFunc, input: [f64], mut out: Vec<f64>) {
+fn eval_ps(f: PdfFunc, input: [f64], mut out: Vec<f64>) fails { Error } {
     let st: Vec<PsItem> = Vec.with_capacity(32)
     for i in 0..input.len() { ps_push_num(mut st, input[i]) }
-    ps_run(f.prog, f.prog.ops.view_of(), mut st)
+    if !ps_run(f.prog, f.prog.ops.view_of(), mut st) { fail .Bad { msg: "PostScript function stack overflow" } }
     let nout = func_out_size(f)
     let len = st.len()
     for k in 0..nout {
@@ -719,7 +804,7 @@ fn eval_func_into(f: PdfFunc, input: [f64], mut out: Vec<f64>) fails { Error } {
         return
     }
     if f.kind == 4u8 {
-        eval_ps(f, input, mut out)
+        eval_ps(f, input, mut out)?
         return
     }
     if f.kind == 0u64 {
@@ -856,7 +941,16 @@ fn parse_lab_dict(data: [u8], mut doc: pdf.Doc, dict_id: pdf.ObjId, mut cs: Colo
     if rg is .Some(v) { cs.range = read_num_array(data, mut doc, v)? }
 }
 
+/// Deepest chain of base/alternate colour spaces followed. Valid files need three at most
+/// (Pattern over Indexed over Separation); a space can also name itself as its own base.
+priv const CS_MAX_DEPTH: u64 = 8u64
+
 pub fn parse_colorspace(data: [u8], mut doc: pdf.Doc, id: pdf.ObjId) -> ColorSpace fails { Error } {
+    parse_colorspace_at(data, mut doc, id, 0u64)?
+}
+
+fn parse_colorspace_at(data: [u8], mut doc: pdf.Doc, id: pdf.ObjId, depth: u64) -> ColorSpace fails { Error } {
+    if depth > CS_MAX_DEPTH { fail .Bad { msg: "colour space nesting limit" } }
     let rid = resolve(data, mut doc, id)?
     match pdf.arena_get(doc.arena, rid) {
         .Name(sp) => {
@@ -874,7 +968,7 @@ pub fn parse_colorspace(data: [u8], mut doc: pdf.Doc, id: pdf.ObjId) -> ColorSpa
                 let cs = ColorSpace.gray()
                 cs.kind = 3u8
                 cs.ncomp = 1u64
-                if items.len() >= 2u64 { cs.alt.push(parse_colorspace(data, mut doc, items[1])?) }
+                if items.len() >= 2u64 { cs.alt.push(parse_colorspace_at(data, mut doc, items[1], depth + 1u64)?) }
                 if items.len() >= 3u64 { match as_i64(data, mut doc, items[2])? { .Some(n) => cs.hival = n.to_u64(), .None => {} } }
                 if items.len() >= 4u64 {
                     match as_bytes(data, mut doc, items[3])? {
@@ -893,7 +987,7 @@ pub fn parse_colorspace(data: [u8], mut doc: pdf.Doc, id: pdf.ObjId) -> ColorSpa
                 let cs = ColorSpace.gray()
                 cs.kind = 4u8
                 cs.ncomp = 1u64
-                if items.len() >= 3u64 { cs.alt.push(parse_colorspace(data, mut doc, items[2])?) }
+                if items.len() >= 3u64 { cs.alt.push(parse_colorspace_at(data, mut doc, items[2], depth + 1u64)?) }
                 if items.len() >= 4u64 { cs.func = parse_function(data, mut doc, items[3])? }
                 return cs
             }
@@ -905,7 +999,7 @@ pub fn parse_colorspace(data: [u8], mut doc: pdf.Doc, id: pdf.ObjId) -> ColorSpa
                     if as_array(data, mut doc, items[1])? is .Some(names) { n = names.len() }
                 }
                 cs.ncomp = n
-                if items.len() >= 3u64 { cs.alt.push(parse_colorspace(data, mut doc, items[2])?) }
+                if items.len() >= 3u64 { cs.alt.push(parse_colorspace_at(data, mut doc, items[2], depth + 1u64)?) }
                 if items.len() >= 4u64 { cs.func = parse_function(data, mut doc, items[3])? }
                 return cs
             }
@@ -943,7 +1037,7 @@ pub fn parse_colorspace(data: [u8], mut doc: pdf.Doc, id: pdf.ObjId) -> ColorSpa
             }
             if fname == "Pattern" {
                 let cs = ColorSpace.pattern()
-                if items.len() >= 2u64 { cs.alt.push(parse_colorspace(data, mut doc, items[1])?) }
+                if items.len() >= 2u64 { cs.alt.push(parse_colorspace_at(data, mut doc, items[1], depth + 1u64)?) }
                 return cs
             }
             match cs_by_name(fname) {
@@ -951,7 +1045,7 @@ pub fn parse_colorspace(data: [u8], mut doc: pdf.Doc, id: pdf.ObjId) -> ColorSpa
                 .None => ColorSpace.gray()
             }
         },
-        .Stream { dict, .. } => parse_colorspace(data, mut doc, dict)?,
+        .Stream { dict, .. } => parse_colorspace_at(data, mut doc, dict, depth + 1u64)?,
         _ => ColorSpace.gray()
     }
 }
@@ -1079,7 +1173,7 @@ fn cs_to_rgb_impl(cs: ColorSpace, comps: [f64], mut out: Vec<f64>) fails { Error
 }
 
 fn cs_to_rgb_try(cs: ColorSpace, comps: [f64], mut out: Vec<f64>) -> bool {
-    cs_to_rgb_impl(cs, comps, mut out) catch { Error.Bad { .. } => return false, Error.Pdf { .. } => return false }
+    cs_to_rgb_impl(cs, comps, mut out) catch { Error.Bad { .. } => return false, Error.Pdf { .. } => return false, Error.Limit { .. } => return false }
     true
 }
 
@@ -1109,7 +1203,7 @@ pub struct Shading {
     pub mesh_data: Vec<u8>
 }
 
-pub fn parse_shading(data: [u8], mut doc: pdf.Doc, id: pdf.ObjId) -> Shading fails { Error } {
+pub fn parse_shading(data: [u8], mut doc: pdf.Doc, id: pdf.ObjId) -> Shading needs { std.tasks.Tasks } fails { Error } {
     let rid = resolve(data, mut doc, id)?
     let dict = match pdf.arena_get(doc.arena, rid) {
         .Stream { dict, .. } => dict,
@@ -1166,7 +1260,8 @@ pub fn parse_shading(data: [u8], mut doc: pdf.Doc, id: pdf.ObjId) -> Shading fai
     let bits_flag = match dget(data, mut doc, dict, "BitsPerFlag")? { .Some(v) => match as_i64(data, mut doc, v)? { .Some(n) => n.to_u64(), .None => 8u64 }, .None => 8u64 }
     let vertices_per_row = match dget(data, mut doc, dict, "VerticesPerRow")? { .Some(v) => match as_i64(data, mut doc, v)? { .Some(n) => n.to_u64(), .None => 0u64 }, .None => 0u64 }
     let decode_mesh = match dget(data, mut doc, dict, "Decode")? { .Some(v) => read_num_array(data, mut doc, v)?, .None => [] }
-    let mesh_data: Vec<u8> = if kind >= 4u64 && kind <= 7u64 { decode_stream(data, mut doc, rid, 134_217_728u64)? } else { [] }
+    let mesh_data: Vec<u8> = []
+    if kind >= 4u64 && kind <= 7u64 { add_content(data, mut doc, rid, 134_217_728u64, mut mesh_data)? }
     Shading { kind: kind, cs: cs, coords: coords, extend: ext, func: func, domain: domain, background: background, matrix: mat, bits_coord: bits_coord, bits_comp: bits_comp, bits_flag: bits_flag, vertices_per_row: vertices_per_row, decode_mesh: decode_mesh, mesh_data: mesh_data }
 }
 

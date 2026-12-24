@@ -17,7 +17,7 @@ fn run() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks }
         return 2u8
     }
     let path = args[0].clone()
-    emit("{\"paso\":\"motor\",\"nombre\":\"BloodPDF\",\"version\":\"0.1.0\"}\n")?
+    emit("{\"paso\":\"motor\",\"nombre\":\"BloodPDF\",\"version\":\"0.2.0\"}\n")?
     let t0 = std.perf.now_ns()
     let opath = std.path.OsPath.from_str(path.clone())
     let mapped_opt: Option<std.ReadMap> = try { .Some(std.sys.Fs.mmap_ro_os(opath)?) } catch { std.sys.IoError { .. } => .None }
@@ -68,7 +68,7 @@ fn run_data(args: Vec<str>, data: [u8], t0: u64) -> u8 needs { std.sys.Fs, std.s
         } }
         let (pw, ph) = page_pixels(geom, lado)
         let canvas = Canvas.new(pw, ph)
-        render_page(data, mut doc, page, geom, lado, mut canvas) catch { e => {
+        let skipped = render_page(data, mut doc, page, geom, lado, mut canvas) catch { e => {
             emit("{\"paso\":\"pagina\",\"n\":$n,\"error\":\"${json_escape(Error.text(move e))}\"}\n")?
             continue
         } }
@@ -89,7 +89,8 @@ fn run_data(args: Vec<str>, data: [u8], t0: u64) -> u8 needs { std.sys.Fs, std.s
             wpt = hpt
             hpt = tmp
         }
-        emit("{\"paso\":\"pagina\",\"n\":$n,\"s\":${fmt_fixed(page_s, 6)},\"pt\":[${fmt_fixed(wpt, 3)},${fmt_fixed(hpt, 3)}],\"px\":[$pw,$ph]}\n")?
+        let notes = if skipped.count > 0u64 { ",\"omitidos\":${skipped.count},\"motivo\":\"${json_escape(skipped.reason)}\"" } else { "" }
+        emit("{\"paso\":\"pagina\",\"n\":$n,\"s\":${fmt_fixed(page_s, 6)},\"pt\":[${fmt_fixed(wpt, 3)},${fmt_fixed(hpt, 3)}],\"px\":[$pw,$ph]$notes}\n")?
     }
     0u8
 }

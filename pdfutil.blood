@@ -3,14 +3,18 @@ namespace bloodpdf
 
 @derive(Eq, Show)
 pub enum Error {
+    /// Something in the document is damaged or not supported: the page can go on without it.
     Bad { msg: str },
-    Pdf { e: pdf.Error }
+    Pdf { e: pdf.Error },
+    /// A resource bound was hit: the page stops, so a hostile file cannot make it retry forever.
+    Limit { msg: str }
 }
 
 pub fn Error.text(move e: Error) -> str {
     match e {
         .Bad { msg } => msg,
-        .Pdf { e: pe } => pdf.format_pdf_error(pe)
+        .Pdf { e: pe } => pdf.format_pdf_error(pe),
+        .Limit { msg } => msg
     }
 }
 
@@ -204,13 +208,13 @@ fn decode_asciihex(raw: Vec<u8>, limit: u64) -> Vec<u8> fails { Error } {
         else if b >= 'A' && b <= 'F' { v = (b - 'A').to_i32() + 10i32 }
         if v < 0 { continue }
         if hi < 0 { hi = v } else {
-            if out.len() >= limit { fail .Bad { msg: "filter limit" } }
+            if out.len() >= limit { fail .Limit { msg: "filter limit" } }
             out.push_byte(((hi * 16 + v) & 255).to_u8())
             hi = -1
         }
     }
     if hi >= 0 {
-        if out.len() >= limit { fail .Bad { msg: "filter limit" } }
+        if out.len() >= limit { fail .Limit { msg: "filter limit" } }
         out.push_byte(((hi * 16) & 255).to_u8())
     }
     out.into_vec()
@@ -225,7 +229,7 @@ fn decode_ascii85(raw: Vec<u8>, limit: u64) -> Vec<u8> fails { Error } {
         if std.bytes.is_space(b) { continue }
         if b == 'z' && count == 0u64 {
             for _ in 0..4u64 {
-                if out.len() >= limit { fail .Bad { msg: "filter limit" } }
+                if out.len() >= limit { fail .Limit { msg: "filter limit" } }
                 out.push_byte(0u8)
             }
             continue
@@ -236,7 +240,7 @@ fn decode_ascii85(raw: Vec<u8>, limit: u64) -> Vec<u8> fails { Error } {
             if count == 5u64 {
                 for k in 0..4u64 {
                     let sh = (24u64 - k * 8u64).to_u32()
-                    if out.len() >= limit { fail .Bad { msg: "filter limit" } }
+                    if out.len() >= limit { fail .Limit { msg: "filter limit" } }
                     out.push_byte(((acc >> sh) & 255u64).to_u8())
                 }
                 acc = 0
@@ -253,7 +257,7 @@ fn decode_ascii85(raw: Vec<u8>, limit: u64) -> Vec<u8> fails { Error } {
         let nout = count - 1u64
         for k in 0..nout {
             let sh = (24u64 - k * 8u64).to_u32()
-            if out.len() >= limit { fail .Bad { msg: "filter limit" } }
+            if out.len() >= limit { fail .Limit { msg: "filter limit" } }
             out.push_byte(((acc >> sh) & 255u64).to_u8())
         }
     }
@@ -272,7 +276,7 @@ fn decode_runlength(raw: Vec<u8>, limit: u64) -> Vec<u8> fails { Error } {
             let cnt = c.to_u64() + 1u64
             for _ in 0..cnt {
                 if i >= n { break }
-                if out.len() >= limit { fail .Bad { msg: "filter limit" } }
+                if out.len() >= limit { fail .Limit { msg: "filter limit" } }
                 out.push_byte(raw[i])
                 i += 1u64
             }
@@ -282,7 +286,7 @@ fn decode_runlength(raw: Vec<u8>, limit: u64) -> Vec<u8> fails { Error } {
             let val = raw[i]
             i += 1u64
             for _ in 0..cnt {
-                if out.len() >= limit { fail .Bad { msg: "filter limit" } }
+                if out.len() >= limit { fail .Limit { msg: "filter limit" } }
                 out.push_byte(val)
             }
         }
@@ -327,15 +331,14 @@ fn apply_predictor(move raw: Vec<u8>, predictor: u64, colors: u64, bpc: u64, col
                 out.push(add_u8(v, left))
             }
         }
-        if out.len() > limit { fail .Bad { msg: "predictor output limit" } }
+        if out.len() > limit { fail .Limit { msg: "predictor output limit" } }
         return out
     }
     if predictor >= 10u64 && predictor <= 15u64 {
         let stride = row_bytes + 1u64
-        if raw.len() % stride != 0u64 { fail .Bad { msg: "truncated PNG predictor" } }
         let rows = raw.len() / stride
         let total = rows * row_bytes
-        if total > limit { fail .Bad { msg: "predictor output limit" } }
+        if total > limit { fail .Limit { msg: "predictor output limit" } }
         let out: Vec<u8> = Vec.filled(total, 0u8)
         for r in 0..rows {
             let src = r * stride
@@ -411,7 +414,7 @@ fn decode_lzw(raw: Vec<u8>, limit: u64, early: u64) -> Vec<u8> fails { Error } {
         } else {
             fail .Bad { msg: "corrupt LZW stream" }
         }
-        if out.len() + entry.len() > limit { fail .Bad { msg: "filter limit" } }
+        if out.len() + entry.len() > limit { fail .Limit { msg: "filter limit" } }
         out.push_bytes(entry)
         if has_prev {
             let ne = prev.clone()
@@ -464,10 +467,58 @@ fn parm_bool(data: [u8], mut doc: pdf.Doc, parms_opt: Option<pdf.ObjId>, key: st
     }
 }
 
-fn apply_filter(data: [u8], mut doc: pdf.Doc, name: str, parms_opt: Option<pdf.ObjId>, move cur: Vec<u8>, limit: u64) -> Vec<u8> fails { Error } {
+/// Inflate a zlib stream onto `out`. When it is cut or damaged, keep what comes before the damage.
+pub fn inflate_salvage(raw: [u8], opts: std.compress.deflate.Options, mut out: Vec<u8>) fails { Error } {
+    let _ = std.compress.deflate.inflate_zlib_into(raw, opts, mut out) catch { e => {
+        if e == .OutputTooLarge || e == .BlockLimit { fail .Limit { msg: "filter limit" } }
+        let base = out.len()
+        salvage_prefix(raw, opts, mut out)
+        if out.len() == base { fail .Bad { msg: "FlateDecode failed: $e" } }
+        0u64
+    } }
+}
+
+priv const SALVAGE_MAX: u64 = 16_777_216u64
+priv const SALVAGE_STEP: u64 = 512u64
+
+/// The decoder drops its output on an error, so look for the longest prefix it still decodes.
+@cold
+fn salvage_prefix(raw: [u8], opts: std.compress.deflate.Options, mut out: Vec<u8>) {
+    if raw.len() <= 2u64 { return }
+    // Without a zlib header this is not a damaged stream but something else.
+    if (raw[0] & 15u8) != 8u8 || (raw[0].to_u32() * 256u32 + raw[1].to_u32()) % 31u32 != 0u32 { return }
+    let body = raw[2u64..raw.len()]
+    // A wrong checksum or a missing tail: the data itself is fine.
+    if try_prefix(body, opts, opts.max_out, mut out) { return }
+    let cap = std.num.min<u64>(opts.max_out, SALVAGE_MAX)
+    let good: u64 = 0u64
+    let bad = SALVAGE_STEP
+    while bad < cap {
+        let probe: Vec<u8> = []
+        if !try_prefix(body, opts, bad, mut probe) { break }
+        good = bad
+        bad = bad * 2u64
+    }
+    if bad > cap { bad = cap }
+    while bad - good > SALVAGE_STEP {
+        let mid = good + (bad - good) / 2u64
+        let probe: Vec<u8> = []
+        if try_prefix(body, opts, mid, mut probe) { good = mid } else { bad = mid }
+    }
+    if good > 0u64 { let _ = try_prefix(body, opts, good, mut out) }
+}
+
+fn try_prefix(body: [u8], opts: std.compress.deflate.Options, max_out: u64, mut out: Vec<u8>) -> bool {
+    let o = std.compress.deflate.Options { max_out: max_out, max_blocks: opts.max_blocks, size_hint: 0u64 }
+    let _ = std.compress.deflate.inflate_prefix_into(body, o, 32_768u64, mut out) catch { _ => return false }
+    true
+}
+
+fn apply_filter(data: [u8], mut doc: pdf.Doc, name: str, parms_opt: Option<pdf.ObjId>, move cur: Vec<u8>, limit: u64, in_globals: bool) -> Vec<u8> fails { Error } {
     if name == "FlateDecode" || name == "Fl" {
         let opts = std.compress.deflate.Options { max_out: limit, max_blocks: 1_000_000u64, size_hint: 0u64 }
-        let inf = std.compress.deflate.inflate_zlib(cur.view_of(), opts) catch { e => fail .Bad { msg: "FlateDecode failed: $e" } }
+        let inf: Vec<u8> = []
+        inflate_salvage(cur.view_of(), opts, mut inf)?
         let pred = parm_or(data, mut doc, parms_opt, "Predictor", 1u64)?
         if pred == 1u64 { return inf }
         let colors = parm_or(data, mut doc, parms_opt, "Colors", 1u64)?
@@ -502,21 +553,25 @@ fn apply_filter(data: [u8], mut doc: pdf.Doc, name: str, parms_opt: Option<pdf.O
         let eol = parm_bool(data, mut doc, parms_opt, "EndOfLine", false)?
         let align = parm_bool(data, mut doc, parms_opt, "EncodedByteAlign", false)?
         let dec = ccitt_decode(move cur, k, columns, rows, black_is_1, eol, align)?
-        if dec.len() > limit { fail .Bad { msg: "filter limit" } }
+        if dec.len() > limit { fail .Limit { msg: "filter limit" } }
         return dec
     }
     if name == "JBIG2Decode" {
         let glob: Vec<u8> = []
         match parms_opt {
             .Some(pid) => match dget(data, mut doc, pid, "JBIG2Globals")? {
-                .Some(gid) => { glob = decode_stream(data, mut doc, gid, limit)? },
+                .Some(gid) => {
+                    // A globals stream that needs globals of its own may point back at itself.
+                    if in_globals { fail .Bad { msg: "nested JBIG2Globals" } }
+                    glob = decode_stream_impl(data, mut doc, gid, limit, true)?
+                },
                 .None => {}
             },
             .None => {}
         }
         match jbig2_decode(glob.view_of(), cur.view_of()) {
             .Some(out) => {
-                if out.len() > limit { fail .Bad { msg: "filter limit" } }
+                if out.len() > limit { fail .Limit { msg: "filter limit" } }
                 return out
             },
             .None => fail .Bad { msg: "JBIG2Decode failed" }
@@ -530,12 +585,11 @@ fn apply_filter(data: [u8], mut doc: pdf.Doc, name: str, parms_opt: Option<pdf.O
 
 /// Decode a stream object through its filter chain.
 pub fn decode_stream(data: [u8], mut doc: pdf.Doc, stream_id: pdf.ObjId, limit: u64) -> Vec<u8> fails { Error } {
-    let rid = resolve(data, mut doc, stream_id)?
-    let .Stream { dict, data_src, data_start, data_len } = pdf.arena_get(doc.arena, rid) else {
-        fail .Bad { msg: "expected stream object" }
-    }
-    // Fast path for plain single FlateDecode content: inflate straight from the source slice
-    // (or mmap) without copying the compressed bytes into an intermediate Vec.
+    decode_stream_impl(data, mut doc, stream_id, limit, false)?
+}
+
+/// Whether FlateDecode without parameters is the only filter of a stream.
+fn only_flate(data: [u8], mut doc: pdf.Doc, dict: pdf.ObjId) -> bool fails { Error } {
     let fast_flate = false
     match dget(data, mut doc, dict, "Filter")? {
         .Some(fid) => {
@@ -572,6 +626,16 @@ pub fn decode_stream(data: [u8], mut doc: pdf.Doc, stream_id: pdf.ObjId, limit: 
             }
         }
     }
+    fast_flate
+}
+
+fn decode_stream_impl(data: [u8], mut doc: pdf.Doc, stream_id: pdf.ObjId, limit: u64, in_globals: bool) -> Vec<u8> fails { Error } {
+    let rid = resolve(data, mut doc, stream_id)?
+    let .Stream { dict, data_src, data_start, data_len } = pdf.arena_get(doc.arena, rid) else {
+        fail .Bad { msg: "expected stream object" }
+    }
+    // Plain single FlateDecode: inflate straight from the source slice (or mmap), without copying it first.
+    let fast_flate = only_flate(data, mut doc, dict)?
     if fast_flate {
         let raw: [u8] = match data_src {
             .Main => {
@@ -592,14 +656,14 @@ pub fn decode_stream(data: [u8], mut doc: pdf.Doc, stream_id: pdf.ObjId, limit: 
         let hint = std.num.min<u64>(limit, data_len * 7u64 + 1024u64)
         let opts = std.compress.deflate.Options { max_out: limit, max_blocks: 1_000_000u64, size_hint: hint }
         let out: Vec<u8> = Vec.with_capacity(hint)
-        let _ = std.compress.deflate.inflate_zlib_into(raw, opts, mut out) catch { e => fail .Bad { msg: "FlateDecode failed: $e" } }
-        if out.len() > limit { fail .Bad { msg: "stream size limit" } }
+        inflate_salvage(raw, opts, mut out)?
+        if out.len() > limit { fail .Limit { msg: "stream size limit" } }
         return out
     }
     let cur = raw_slice(data, doc, data_src, data_start, data_len)
     let filter_id = dget(data, mut doc, dict, "Filter")?
     let .Some(fid) = filter_id else {
-        if cur.len() > limit { fail .Bad { msg: "stream size limit" } }
+        if cur.len() > limit { fail .Limit { msg: "stream size limit" } }
         return cur
     }
     let rfil = resolve(data, mut doc, fid)?
@@ -634,37 +698,57 @@ pub fn decode_stream(data: [u8], mut doc: pdf.Doc, stream_id: pdf.ObjId, limit: 
     let buf = cur
     for i in 0..nf {
         let p = filter_parm(data, mut doc, parms_opt, i, nf)?
-        buf = apply_filter(data, mut doc, names[i], p, move buf, limit)?
+        buf = apply_filter(data, mut doc, names[i], p, move buf, limit, in_globals)?
     }
     buf
 }
 
+/// Compressed size from which a content stream is worth inflating in parallel.
+const PAR_CONTENT: u64 = 524_288u64
+
+/// Adds to `out` a stream that may be large (one of a page's /Contents, a mesh), decoded.
+fn add_content(data: [u8], mut doc: pdf.Doc, id: pdf.ObjId, limit: u64, mut out: Vec<u8>) needs { std.tasks.Tasks } fails { Error } {
+    let rid = resolve(data, mut doc, id)?
+    if pdf.arena_get(doc.arena, rid) is .Stream { dict, data_src, data_start, data_len } {
+        if data_src is .Main && data_len >= PAR_CONTENT && data_start <= data.len() && data_len <= data.len() - data_start
+            && data[data_start] & 15u8 == 8u8 && only_flate(data, mut doc, dict)? {
+            // Without the two bytes of the zlib header; damaged data goes on below, which keeps what it can.
+            if pf_inflate(data[(data_start + 2u64)..(data_start + data_len)], limit, mut out) { return }
+        }
+    }
+    let chunk = decode_stream(data, mut doc, rid, limit)?
+    if out.len() == 0u64 { out = chunk } else { out.append_copy(chunk) }
+}
+
 /// Concatenate and decode a page's /Contents (single stream or array of streams).
-pub fn collect_contents(data: [u8], mut doc: pdf.Doc, contents_id: pdf.ObjId, limit: u64) -> Vec<u8> fails { Error } {
+pub fn collect_contents(data: [u8], mut doc: pdf.Doc, contents_id: pdf.ObjId, limit: u64) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
     let rid = resolve(data, mut doc, contents_id)?
+    let out: Vec<u8> = []
     match pdf.arena_get(doc.arena, rid) {
-        .Stream { .. } => decode_stream(data, mut doc, rid, limit)?,
+        .Stream { .. } => add_content(data, mut doc, rid, limit, mut out)?,
         .Array { .. } => {
             let .Some(items) = as_array(data, mut doc, rid)? else { return [] }
-            let out = std.bytes.Bytes.with_capacity(4096)
             for it in items {
-                let chunk = decode_stream(data, mut doc, it, limit)?
-                out.push_bytes(chunk)
-                out.push_byte('\n')
-                if out.len() > limit { fail .Bad { msg: "content stream too large" } }
+                // A damaged piece does not take the others with it.
+                add_content(data, mut doc, it, limit, mut out) catch { e => match e {
+                    .Limit { msg } => fail .Limit { msg: msg },
+                    _ => {}
+                } }
+                out.push('\n')
+                if out.len() > limit { fail .Limit { msg: "content stream too large" } }
             }
-            out.into_vec()
         },
-        .Null => [],
+        .Null => {},
         _ => fail .Bad { msg: "invalid /Contents" }
     }
+    out
 }
 
 fn inflate_into_expected(raw: [u8], expected: u64, limit: u64) -> Vec<u8> fails { Error } {
     let cap_alloc = expected + 4096u64
     let out: Vec<u8> = Vec.with_capacity(cap_alloc)
     let opts = std.compress.deflate.Options { max_out: limit, max_blocks: 10_000_000u64, size_hint: expected }
-    let _ = std.compress.deflate.inflate_zlib_into(raw, opts, mut out) catch { e => fail .Bad { msg: "FlateDecode failed: $e" } }
+    inflate_salvage(raw, opts, mut out)?
     out
 }
 
@@ -690,7 +774,6 @@ fn predictor_inplace(move buf: Vec<u8>, pred: u64, colors: u64, bpc: u64, column
     }
     if pred >= 10u64 && pred <= 15u64 {
         let stride = row_bytes + 1u64
-        if buf.len() % stride != 0u64 { fail .Bad { msg: "truncated PNG predictor" } }
         let rows = buf.len() / stride
         let d: [u8] = buf.slice_mut(0u64, buf.len())
         for r in 0..rows {

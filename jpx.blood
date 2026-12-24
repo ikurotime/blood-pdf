@@ -1,5 +1,6 @@
 /// Compact JPEG 2000 (JPX/JP2) decoder: boxes/codestream, LRCP single-tile packets,
 /// MQ tier-1 bit modeling and 5/3 & 9/7 inverse wavelet transforms.
+/// Based on the pdf.js decoder (Apache-2.0), see TERCEROS.md.
 namespace bloodpdf
 
 const JPX_LL_LABELS: [u8; 75] = [0,5,8,0,3,7,8,0,4,7,8,0,0,0,0,0,1,6,8,0,3,7,8,0,4,7,8,0,0,0,0,0,2,6,8,0,3,7,8,0,4,7,8,0,0,0,0,0,2,6,8,0,3,7,8,0,4,7,8,0,0,0,0,0,2,6,8,0,3,7,8,0,4,7,8]

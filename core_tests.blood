@@ -55,7 +55,7 @@ test "ccitt g3 one white row" {
 }
 
 test "render a tiny red pdf" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
     let src = "%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << >> /Contents 4 0 R >>\nendobj\n4 0 obj\n<< /Length 26 >>\nstream\n1 0 0 rg 0 0 100 100 re f\nendstream\nendobj\nxref\n0 5\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \n0000000115 00000 n \n0000000219 00000 n \ntrailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n294\n%%EOF\n"
     let data = std.bytes.of_str(src)
     let doc = pdf.parse_doc(data)?
@@ -66,7 +66,7 @@ test "render a tiny red pdf" {
     assert geom.x1 == 100.0
     assert geom.y1 == 100.0
     let c = Canvas.new(20u64, 20u64)
-    render_page(data, mut doc, page, geom, 20u64, mut c)?
+    let _ = render_page(data, mut doc, page, geom, 20u64, mut c)?
     let i = (10u64 * 20u64 + 10u64) * 3u64
     assert c.rgb[i] == 255u8
     assert c.rgb[i + 1u64] == 0u8
@@ -87,9 +87,11 @@ test "lazy page_at resolves requested page" {
     let data = std.bytes.of_str(src)
     let doc = pdf.parse_doc(data)?
     assert pdf.quick_page_count(data, mut doc)? == 1u64
-    let p0 = pdf.page_at(data, mut doc, 0u64)?
-    assert p0.obj_num == 3u32
-    assert p0.has_mediabox
+    provide { std.tasks.PoolTasks } {
+        let p0 = pdf.page_at(data, mut doc, 0u64)?
+        assert p0.obj_num == 3u32
+        assert p0.has_mediabox
+    }
 }
 
 test "embedded CFF and Type1 glyph interpreters" {
@@ -132,4 +134,546 @@ test "embedded JBIG2 base stream" {
     let out = jbig2_decode([], src.view_of()) ?? []
     assert out.len() == 20000u64
     assert out[0] == 255u8 && out[1] == 255u8 && out[2] == 255u8 && out[3] == 255u8
+}
+
+/// Render page one of a document made of these objects (1 is the catalog) on a 40 px square.
+fn render_objects(objs: [str]) -> (Canvas, Skipped) needs { std.tasks.Tasks, std.sys.Fs } fails { Error } {
+    let data = document_bytes(objs)
+    let doc = pdf.parse_doc(data.view_of()) catch { e => fail .Pdf { e: e } }
+    let page = pdf.page_at(data.view_of(), mut doc, 0u64) catch { e => fail .Pdf { e: e } }
+    let geom = page_geometry(data.view_of(), mut doc, page)?
+    let c = Canvas.new(40u64, 40u64)
+    let skipped = render_page(data.view_of(), mut doc, page, geom, 40u64, mut c)?
+    (c, skipped)
+}
+
+fn document_bytes(objs: [str]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("%PDF-1.7\n")
+    let offs: Vec<u64> = []
+    for i in 0..objs.len() {
+        offs.push(out.len())
+        out.push_str("${i + 1u64} 0 obj\n${objs[i]}\nendobj\n")
+    }
+    let xref = out.len()
+    out.push_str("xref\n0 ${objs.len() + 1u64}\n0000000000 65535 f \n")
+    for o in offs {
+        let n = "$o"
+        for _ in n.len()..10u64 { out.push_byte('0') }
+        out.push_str("$n 00000 n \n")
+    }
+    out.push_str("trailer\n<< /Size ${objs.len() + 1u64} /Root 1 0 R >>\nstartxref\n$xref\n%%EOF\n")
+    out.into_vec()
+}
+
+/// One 40 x 40 pt page with these resources and content, plus objects from number 5 on.
+fn render_content(res: str, content: str, extra: [str]) -> Canvas needs { std.tasks.Tasks, std.sys.Fs } fails { Error } {
+    let (c, _) = render_with_notes(res, content, extra)?
+    c
+}
+
+fn render_with_notes(res: str, content: str, extra: [str]) -> (Canvas, Skipped) needs { std.tasks.Tasks, std.sys.Fs } fails { Error } {
+    let objs: Vec<str> = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 40 40] /Resources << $res >> /Contents 4 0 R >>",
+        "<< /Length ${content.len()} >>\nstream\n$content\nendstream"
+    ]
+    for i in 0..extra.len() { objs.push(extra[i].clone()) }
+    render_objects(objs.view_of())?
+}
+
+fn rgb_at(c: Canvas, x: u64, y: u64) -> (u8, u8, u8) {
+    let i = (y * c.w + x) * 3u64
+    (c.rgb[i], c.rgb[i + 1u64], c.rgb[i + 2u64])
+}
+
+/// Why the first element left out of the page was left out, or "" when all were drawn.
+fn skip_reason(res: str, content: str, extra: [str]) -> str needs { std.tasks.Tasks, std.sys.Fs } {
+    let (_, skipped) = render_with_notes(res, content, extra) catch { e => return "stopped: ${Error.text(move e)}" }
+    skipped.reason
+}
+
+test "self-referencing objects are skipped instead of recursing" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+    let image = "q 40 0 0 40 0 0 cm /Im Do Q"
+    // JBIG2 globals whose globals are themselves
+    let globals = skip_reason("/XObject << /Im 5 0 R >>", image, [
+        "<< /Length 3 /Subtype /Image /Width 8 /Height 8 /BitsPerComponent 1 /ColorSpace /DeviceGray /Filter /JBIG2Decode /DecodeParms << /JBIG2Globals 6 0 R >> >>\nstream\nabc\nendstream",
+        "<< /Length 3 /Filter /JBIG2Decode /DecodeParms << /JBIG2Globals 6 0 R >> >>\nstream\nabc\nendstream"
+    ])
+    assert globals == "nested JBIG2Globals"
+    // an Indexed space that is its own base
+    let indexed = skip_reason("/XObject << /Im 5 0 R >>", image, [
+        "<< /Length 1 /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace 6 0 R >>\nstream\na\nendstream",
+        "[/Indexed 6 0 R 1 <0000>]"
+    ])
+    assert indexed == "colour space nesting limit"
+    // a stitching function that lists itself
+    let stitching = skip_reason("/Shading << /S << /ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 40 0] /Function 5 0 R >> >>", "/S sh", [
+        "<< /FunctionType 3 /Domain [0 1] /Bounds [] /Encode [0 1] /Functions [5 0 R] >>"
+    ])
+    assert stitching == "function nesting limit"
+    }
+}
+
+test "single-point subpaths paint only with round caps" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+    let closed = render_content("", "20 w 1 J 20 20 m h S", [])?
+    assert rgb_at(closed, 20u64, 20u64) == (0u8, 0u8, 0u8)
+    let repeated = render_content("", "20 w 1 J 20 20 m 20 20 l S", [])?
+    assert rgb_at(repeated, 20u64, 20u64) == (0u8, 0u8, 0u8)
+    let square = render_content("", "20 w 2 J 20 20 m h S", [])?
+    assert rgb_at(square, 20u64, 20u64) == (255u8, 255u8, 255u8)
+    let lone = render_content("", "20 w 1 J 20 20 m S", [])?
+    assert rgb_at(lone, 20u64, 20u64) == (255u8, 255u8, 255u8)
+    }
+}
+
+test "a translucent stroke hides its own fill" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+    let gs = "/ExtGState << /G << /CA 0.5 >> >>"
+    let c = render_content(gs, "/G gs 0 0 1 rg 1 0 0 RG 20 w 10 10 20 20 re B", [])?
+    // half red over white, with no blue left from the fill
+    let (r, g, b) = rgb_at(c, 14u64, 20u64)
+    assert r == 255u8
+    assert g > 125u8 && g < 130u8
+    assert b > 125u8 && b < 130u8
+    }
+}
+
+test "text clip is the union of its glyphs" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+    let c = Canvas.new(16u64, 16u64)
+    let st = GState.new(Matrix.identity())
+    let fc = FontCache.new()
+    let data = document_bytes(["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [] /Count 0 >>"])
+    let doc = pdf.parse_doc(data.view_of())?
+    let left = Path.new()
+    left.rect(0.0, 0.0, 10.0, 16.0)
+    let right = Path.new()
+    right.rect(6.0, 0.0, 6.0, 16.0)
+    paint_glyph_path(data.view_of(), mut doc, mut c, left, Matrix.identity(), st, 7u8, mut fc)?
+    paint_glyph_path(data.view_of(), mut doc, mut c, right, Matrix.identity(), st, 7u8, mut fc)?
+    apply_text_clip(mut c)
+    assert c.clip[2] == 255u8
+    assert c.clip[8] == 255u8
+    assert c.clip[11] == 255u8
+    assert c.clip[13] == 0u8
+    }
+}
+
+test "composite glyphs draw every part" {
+    // glyph 0: a 100-unit square; glyph 1: that square twice, the second one 200 units to the right
+    let data: Vec<u8> = [
+        0u8, 0u8, 0u8, 14u8, 0u8, 27u8,
+        0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 100u8, 0u8, 100u8, 0u8, 3u8, 0u8, 0u8,
+        0x31u8, 0x33u8, 0x35u8, 0x23u8, 100u8, 100u8, 100u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        255u8, 255u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0x22u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0x03u8, 0u8, 0u8, 0u8, 200u8, 0u8, 0u8
+    ]
+    let ttf = Ttf { data: data, upm: 1000.0, loca_fmt: 0i64, num_glyphs: 2u64, num_hmetrics: 0u64, cmap_uni: 0u64, cmap_sym: 0u64, cmap_mac: 0u64, loca_off: 0u64, glyf_off: 6u64, hmtx_off: 0u64 }
+    assert ttf_glyph_path(ttf, 0u64).subs.len() == 1u64
+    let p = ttf_glyph_path(ttf, 1u64)
+    assert p.subs.len() == 2u64
+    assert p.subs[1].sx - p.subs[0].sx == 200.0
+}
+
+test "glyph names map to Unicode" {
+    assert glyph_name_unicode("A") == 0x41u64
+    assert glyph_name_unicode("ntilde") == 0xf1u64
+    assert glyph_name_unicode("quotedblleft") == 0x201cu64
+    assert glyph_name_unicode("Euro") == 0x20acu64
+    assert glyph_name_unicode("a.alt") == 0x61u64
+    assert glyph_name_unicode("uni0416") == 0x416u64
+    assert glyph_name_unicode(".notdef") == 0u64
+    assert glyph_name_unicode("") == 0u64
+}
+
+test "system faces follow the font's name, then its flags" {
+    let sans = system_face_key("Helvetica", 0i64)
+    assert system_face_key("ABCDEF+Arial-BoldMT", 0i64) == sans + 1u64
+    assert system_face_key("Helvetica-Oblique", 0i64) == sans + 2u64
+    assert system_face_key("Times-BoldItalic", 0i64) == system_face_key("Times-Roman", 0i64) + 3u64
+    assert system_face_key("Desconocida", 2i64) == system_face_key("Times-Roman", 0i64)
+    assert system_face_key("Desconocida", 1i64) == system_face_key("Courier", 0i64)
+    assert system_face_key("OpenSans", 2i64) == sans
+}
+
+test "a damaged element does not take the page with it" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+    let around = "0 1 0 rg 0 30 40 10 re f /Im Do /S sh /C cs 0 0 1 rg 0 0 40 10 re f"
+    let (c, skipped) = render_with_notes("/XObject << /Im 5 0 R >> /Shading << /S << /ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 1 1] /Function 99 0 R >> >> /ColorSpace << /C [/Indexed 6 0 R 1 <00>] >>", around, [
+        "<< /Length 4 /Subtype /Image /Width 8 /Height 8 /BitsPerComponent 8 /ColorSpace /DeviceGray /Filter /FlateDecode >>\nstream\nnada\nendstream",
+        "[/Indexed 6 0 R 1 <00>]"
+    ])?
+    assert rgb_at(c, 20u64, 5u64) == (0u8, 255u8, 0u8)
+    assert rgb_at(c, 20u64, 35u64) == (0u8, 0u8, 255u8)
+    assert skipped.count == 3u64
+    assert skipped.reason.contains("FlateDecode")
+    }
+}
+
+test "a form's clip ends with the form" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+    let c = render_content("/XObject << /F 5 0 R >>", "/F Do 0 0 1 rg 0 0 m 40 0 l 20 20 l h f", [
+        "<< /Length 27 /Subtype /Form /BBox [0 30 10 40] >>\nstream\n1 0 0 rg 0 0 40 40 re f    \nendstream"
+    ])?
+    assert rgb_at(c, 5u64, 5u64) == (255u8, 0u8, 0u8)
+    assert rgb_at(c, 20u64, 5u64) == (255u8, 255u8, 255u8)
+    assert rgb_at(c, 20u64, 35u64) == (0u8, 0u8, 255u8)
+    }
+}
+
+test "inflate keeps what comes before the damage" {
+    let plain: Vec<u8> = []
+    for i in 0..20_000u64 { plain.push(((i * i / 7u64) % 251u64).to_u8()) }
+    let z: Vec<u8> = []
+    let _ = std.compress.deflate.deflate_zlib_into(plain.view_of(), mut z)
+    let opts = std.compress.deflate.Options { max_out: 1_000_000u64, max_blocks: 1000u64, size_hint: 0u64 }
+    // a wrong checksum loses nothing
+    let sum = z.clone()
+    let last = sum.len() - 1u64
+    sum[last] = sum[last] ^ 0xffu8
+    let a: Vec<u8> = []
+    inflate_salvage(sum.view_of(), opts, mut a)?
+    assert a == plain
+    // a cut stream keeps its start
+    let b: Vec<u8> = []
+    inflate_salvage(z[0u64..z.len() / 2u64], opts, mut b)?
+    assert b.len() > 500u64 && b.len() < plain.len()
+    for i in 0..b.len() { assert b[i] == plain[i] }
+    // the size limit still stops it
+    let small = std.compress.deflate.Options { max_out: 100u64, max_blocks: 1000u64, size_hint: 0u64 }
+    let c: Vec<u8> = []
+    let limit = ""
+    inflate_salvage(z.view_of(), small, mut c) catch { e => { limit = Error.text(move e) } }
+    assert limit == "filter limit"
+}
+
+test "ToUnicode maps read characters, ranges and surrogates" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+    let map = "2 beginbfchar <0001> <0041> <0002> <D840DC0B> endbfchar 2 beginbfrange <0010> <0012> <3042> <0020> <0021> [<00F1> <20AC>] endbfrange"
+    let data = document_bytes(["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [] /Count 0 >>", "<< /Length ${map.len()} >>\nstream\n$map\nendstream"])
+    let doc = pdf.parse_doc(data.view_of())?
+    let id = pdf.get_obj(data.view_of(), mut doc, 3u32)?
+    let m = parse_to_unicode(data.view_of(), mut doc, id)?
+    assert m.lookup(1u64) == .Some(0x41u64)
+    assert m.lookup(2u64) == .Some(0x2000bu64)
+    assert m.lookup(0x12u64) == .Some(0x3044u64)
+    assert m.lookup(0x21u64) == .Some(0x20acu64)
+    assert m.lookup(3u64) == .None
+    }
+}
+
+/// One JBIG2 segment of page 1: number, type and data.
+fn jb_segment(num: u8, typ: u8, data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [0u8, 0u8, 0u8, num, typ, 0u8, 1u8, 0u8, 0u8, 0u8, data.len().to_u8()]
+    out.push_bytes(data)
+    out
+}
+
+test "JBIG2 sizes and counts that the data cannot back are refused" {
+    let page = jb_segment(0u8, 48u8, [0u8, 0u8, 0u8, 8u8, 0u8, 0u8, 0u8, 8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    // A generic region of 4 294 967 295 x 4 294 967 295.
+    let huge = page.clone()
+    let generic = jb_segment(1u8, 38u8, [255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 3u8, 255u8, 253u8, 255u8, 2u8, 254u8, 254u8, 254u8, 1u8, 2u8])
+    huge.push_bytes(generic.view_of())
+    assert jbig2_decode([], huge.view_of()) is .None
+    // Symbol dictionaries of a million symbols in four bytes: Huffman, then arithmetic.
+    let huffman = page.clone()
+    let d1 = jb_segment(1u8, 0u8, [0u8, 1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 15u8, 255u8, 255u8, 0u8, 0u8, 0u8, 0u8])
+    huffman.push_bytes(d1.view_of())
+    let _ = jbig2_decode([], huffman.view_of())
+    let arithmetic = page.clone()
+    let d2 = jb_segment(1u8, 0u8, [0u8, 0u8, 3u8, 255u8, 253u8, 255u8, 2u8, 254u8, 254u8, 254u8, 0u8, 0u8, 0u8, 1u8, 0u8, 15u8, 255u8, 255u8, 1u8, 2u8, 3u8, 4u8])
+    arithmetic.push_bytes(d2.view_of())
+    let _ = jbig2_decode([], arithmetic.view_of())
+}
+
+/// Bytes that look like a content stream: numbers that repeat in part, always the same for a `seed`.
+fn sample_text(size: u64, seed: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let x = seed * 2u64 + 1u64
+    while out.len() < size {
+        x = (x * 1_103_515_245u64 + 12_345u64) % 2_147_483_648u64
+        let a = (x >> 7u64) % 40_000u64
+        let b = (x >> 11u64) % 9_000u64
+        out.push_str("$a.${b % 10u64} $b m $a ${b + 1u64} l\n")
+    }
+    out.into_vec()
+}
+
+test "parallel inflate gives the same bytes as the serial one" {
+    provide { std.tasks.PoolTasks } {
+    let text = sample_text(5_000_000u64, 7u64)
+    for level in [1u8, 6u8, 9u8] {
+        let packed = std.compress.deflate.deflate_level(text.view_of(), level)
+        let out: Vec<u8> = [1u8, 2u8, 3u8]
+        assert pf_inflate(packed.view_of(), 100_000_000u64, mut out)
+        assert out.len() == text.len() + 3u64 && out[2] == 3u8
+        assert std.bytes.eq(out[3u64..], text.view_of())
+        // Over the limit, or cut short: nothing is added.
+        let none: Vec<u8> = [9u8]
+        assert !pf_inflate(packed.view_of(), 1_000_000u64, mut none)
+        assert none.len() == 1u64
+        assert !pf_inflate(packed[0u64..packed.len() / 2u64], 100_000_000u64, mut none)
+        assert none.len() == 1u64
+    }
+    // Bytes that do not compress travel in stored blocks.
+    let noise: Vec<u8> = []
+    let x = 99u64
+    while noise.len() < 2_000_000u64 {
+        x = (x * 6_364_136_223u64 + 1_442_695_040u64) % 1_000_000_007u64
+        noise.push((x >> 9u64 & 255u64).to_u8())
+    }
+    let stored = std.compress.deflate.deflate(noise.view_of())
+    let back: Vec<u8> = []
+    assert pf_inflate(stored.view_of(), 100_000_000u64, mut back)
+    assert std.bytes.eq(back.view_of(), noise.view_of())
+    }
+}
+
+/// Renders `line` repeated `times`, plain or with a harmless operator in between that keeps `vec_run` away.
+fn render_lines(lines: [str], times: u64, apart: bool) -> Canvas needs { std.tasks.Tasks, std.sys.Fs } fails { Error } {
+    let s = std.bytes.Bytes.new()
+    for i in 0..times {
+        s.push_str(lines[i % lines.len()])
+        s.push_str(if apart { "\n0 i\n" } else { "\n    \n" })
+    }
+    render_content("", s.to_str() catch { _ => "" }, [])?
+}
+
+test "long vector content paints the same in parallel" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+    let lines = [
+        "0.9 0.2 0.1 rg 3 3 m 20 7 l 14 31 l h f",
+        "/DeviceRGB cs 0.1 0.6 0.3 sc 10 12 m 15 30 25 30 30.5 12.25 c 25 2 15 2 v h f*",
+        "0.3 g 5.5 5.5 8 3.25 re f 1 1 2 2 re 6 6 3 3 re f",
+        "4 30 9 6 re 20 30 9 6 re S",
+        "0 0 1 rg 30 20 m 39 20 l 39 39 l 30 39 l 32 25 l f",
+        "2 2 m 12 20 l 38 9 l S 0.5 0.5 0.1 rg"
+    ]
+    let a = render_lines(lines, 40_000u64, false)?
+    let b = render_lines(lines, 40_000u64, true)?
+    assert std.bytes.eq(a.rgb.view_of(), b.rgb.view_of())
+    }
+}
+
+test "tiny text goes by its size on the page" {
+    let half = Matrix { a: 0.5, b: 0.0, c: 0.0, d: 0.5, e: 0.0, f: 0.0 }
+    let big = Matrix { a: 12.0, b: 0.0, c: 0.0, d: 12.0, e: 0.0, f: 0.0 }
+    assert !text_is_tiny(1.0, big, half)
+    assert text_is_tiny(1.0, half, half)
+    let flat = Matrix { a: 100.0, b: 0.0, c: 0.0, d: 0.5, e: 0.0, f: 0.0 }
+    assert text_is_tiny(1.0, flat, half) && !text_is_tiny(-3.0, flat, half)
+}
+
+test "short lines without round caps leave no dot" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+    let c = render_content("", "8 w 1 J 10 10 m 10 10 l S 0 J 30 30 m 30 30 l S 2 J 30 10 m 30 10 l S", [])?
+    assert rgb_at(c, 10u64, 30u64) != (255u8, 255u8, 255u8)
+    assert rgb_at(c, 30u64, 10u64) == (255u8, 255u8, 255u8)
+    assert rgb_at(c, 30u64, 30u64) == (255u8, 255u8, 255u8)
+    }
+}
+
+test "a star that covers the page keeps its hole under the even-odd rule" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+    let star = "20 1000 m 607.8 -789 l -931 309 l 971 309 l -567.8 -789 l h"
+    let odd = render_content("", "$star f*", [])?
+    assert rgb_at(odd, 20u64, 20u64) == (255u8, 255u8, 255u8)
+    let full = render_content("", "$star f", [])?
+    assert rgb_at(full, 20u64, 20u64) == (0u8, 0u8, 0u8)
+    }
+}
+
+test "dots read in pieces add up to the same" {
+    provide { std.tasks.PoolTasks } {
+    let s = std.bytes.Bytes.new()
+    for i in 0..200_000u64 { s.push_str("${i * 7u64 % 640u64} ${i * 13u64 % 480u64} m ${i * 7u64 % 640u64} ${i * 13u64 % 480u64} l S\n") }
+    let src = s.into_vec()
+    let pen = DotPen { ctm: Matrix { a: 0.1, b: 0.0, c: 0.0, d: 0.1, e: 0.0, f: 0.0 }, hw: 0.05, det: 0.01, line_cap: 1u8, w: 64u64, h: 48u64, strokes: true, fills: false }
+    let one = DotSheet { cov: Vec.filled(64u64 * 48u64, 0.0f32), active: [] }
+    let many = DotSheet { cov: Vec.filled(64u64 * 48u64, 0.0f32), active: [] }
+    assert dot_scan(src.view_of(), 0u64, src.len(), pen, mut one) + 1u64 >= src.len()
+    assert dot_scan_long(src.view_of(), 0u64, pen, mut many) + 1u64 >= src.len()
+    assert one.active.len() == many.active.len()
+    for i in 0..one.cov.len() { assert std.f64.abs(one.cov[i].to_f64() - many.cov[i].to_f64()) < 0.001 }
+    }
+}
+
+test "row filters undo what the PNG specification says" {
+    let n = 60u64
+    let src: Vec<u8> = []
+    let prev: Vec<u8> = []
+    for i in 0..n { src.push((i * 37u64 % 251u64).to_u8()); prev.push((i * 91u64 % 253u64).to_u8()) }
+    for bpp in [1u64, 3u64, 4u64] {
+        for tag in 0u8..5u8 {
+            let cur: Vec<u8> = Vec.filled(n, 0u8)
+            assert unfilter_row(tag, src.view_of(), prev.view_of(), mut cur[0u64..n], bpp)
+            for i in 0..n {
+                let a = if i >= bpp { cur[i - bpp].to_i64() } else { 0i64 }
+                let b = prev[i].to_i64()
+                let c = if i >= bpp { prev[i - bpp].to_i64() } else { 0i64 }
+                let p = a + b - c
+                let (pa, pb, pc) = ((p - a) * (p - a), (p - b) * (p - b), (p - c) * (p - c))
+                let paeth = if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+                let guess = if tag == 0u8 { 0i64 } else if tag == 1u8 { a } else if tag == 2u8 { b } else if tag == 3u8 { (a + b) / 2i64 } else { paeth }
+                assert cur[i].to_i64() == (src[i].to_i64() + guess) % 256i64
+            }
+        }
+    }
+    let cur: Vec<u8> = Vec.filled(n, 0u8)
+    assert !unfilter_row(5u8, src.view_of(), prev.view_of(), mut cur[0u64..n], 3u64)
+}
+
+test "a huge exponent costs nothing" {
+    let s = std.bytes.of_str("1e99999999999999999999 2.5e2 5e-99999999999 0e999999999 -3e1")
+    assert parse_number_at(s, 0u64, 22u64) > 1.0e300
+    assert parse_number_at(s, 23u64, 28u64) == 250.0
+    assert parse_number_at(s, 29u64, 43u64) == 0.0
+    assert parse_number_at(s, 44u64, 55u64) == 0.0
+    assert parse_number_token(s, 0u64).0 > 1.0e300
+    assert parse_number_token(s, 23u64).0 == 250.0
+    assert parse_number_token(s, 44u64).0 == 0.0
+    assert parse_number_token(s, 56u64).0 == -30.0
+}
+
+test "inflate refuses copies from before the data" {
+    provide { std.tasks.PoolTasks } {
+    // A fixed block: "a", then three bytes from two places back, where there is only one.
+    let bad = [0x4bu8, 0x04u8, 0x42u8, 0x00u8]
+    let good = [0x4bu8, 0x04u8, 0x02u8, 0x00u8]
+    let out: Vec<u8> = []
+    assert pf_inflate(good, 1_000u64, mut out)
+    assert std.bytes.eq(out.view_of(), std.bytes.of_str("aaaa"))
+    let none: Vec<u8> = []
+    assert !pf_inflate(bad, 1_000u64, mut none)
+    assert none.len() == 0u64
+    }
+}
+
+/// Why a shading with this calculator function was left out, or "" when it was drawn.
+fn calculator_skip(program: str) -> str needs { std.tasks.Tasks, std.sys.Fs } {
+    let shading = "/Shading << /S << /ShadingType 1 /ColorSpace /DeviceGray /Domain [0 40 0 40] /Function 5 0 R >> >>"
+    skip_reason(shading, "/S sh", ["<< /FunctionType 4 /Domain [0 40 0 40] /Range [0 1] /Length ${program.len()} >>\nstream\n$program\nendstream"])
+}
+
+test "calculator functions survive wild operands" {
+    assert ps_shift(1i64, 100i64) == 0i64 && ps_shift(-5i64, -100i64) == -1i64
+    assert ps_shift(3i64, 4i64) == 48i64 && ps_shift(48i64, -4i64) == 3i64
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+    assert calculator_skip("{ pop pop 1 100 bitshift }") == ""
+    assert calculator_skip("{ 1 2 copy 4 copy 8 copy 16 copy 32 copy 64 copy 128 copy 256 copy 512 copy 1000 copy }") == "PostScript function stack overflow"
+    }
+}
+
+test "a page pixel that only grazes a big image gets nothing" {
+    let edges: Vec<f64> = [-0.0001, 0.0, 4.0, 8.0, 8.0001]
+    let .Some(g) = BoxGrid.from_edges(edges, edges, 8u64, 8u64) else { assert false; return }
+    assert g.x0[0] == g.x1[0] && g.x0[3] == g.x1[3] && g.rows_in[0] == 0u32 && g.rows_in[3] == 0u32
+    assert g.x0[1] == 0u32 && g.x1[1] == 4u32 && g.x0[2] == 4u32 && g.x1[2] == 8u32
+    assert g.row_of[0] == 1u32 && g.row_of[7] == 2u32
+}
+
+fn tiling_using(inner: str) -> str {
+    "<< /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10 /Resources << /Pattern << /P $inner 0 R >> >> /Length 53 >>\nstream\n/Pattern cs /P scn 0 0 8 8 re f 1 0 0 rg 0 0 5 5 re f\nendstream"
+}
+
+test "patterns, soft masks and Type3 glyphs that use themselves end" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+    let c = render_content("/Pattern << /P 5 0 R >>", "/Pattern cs /P scn 0 0 40 40 re f", [tiling_using("6"), tiling_using("5")])?
+    assert rgb_at(c, 2u64, 38u64) == (255u8, 0u8, 0u8)
+    let mask = ["<< /Type /ExtGState /SMask << /S /Luminosity /G 6 0 R >> >>",
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 40 40] /Group << /S /Transparency /CS /DeviceGray >> /Resources << /ExtGState << /G 5 0 R >> >> /Length 28 >>\nstream\n/G gs 1 g 0 0 20 40 re f    \nendstream"]
+    let m = render_content("/ExtGState << /G 5 0 R >>", "/G gs 1 0 0 rg 0 0 40 40 re f", mask)?
+    assert rgb_at(m, 5u64, 20u64) == (255u8, 0u8, 0u8)
+    let font = ["<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] /FontMatrix [0.001 0 0 0.001 0 0] /CharProcs << /a 6 0 R >> /Encoding << /Differences [97 /a] >> /FirstChar 97 /LastChar 97 /Widths [1000] /Resources << /Font << /F 5 0 R >> >> >>",
+        "<< /Length 54 >>\nstream\n1000 0 d0 0 0 500 500 re f BT /F 900 Tf (aa) Tj ET    \nendstream"]
+    let t = render_content("/Font << /F 5 0 R >>", "BT /F 20 Tf 5 5 Td (a) Tj ET", font)?
+    assert rgb_at(t, 8u64, 32u64) == (0u8, 0u8, 0u8)
+    }
+}
+
+test "a mesh with no bits per vertex ends" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+    for kind in 4..8u64 {
+        let sh = "<< /ShadingType $kind /ColorSpace /DeviceRGB /BitsPerCoordinate 0 /BitsPerComponent 0 /BitsPerFlag 0 /VerticesPerRow 2 /Decode [0 40 0 40 0 1 0 1 0 1] /Length 8 >>\nstream\nabcdefgh\nendstream"
+        let _ = render_content("/Shading << /S 5 0 R >>", "/S sh", [sh])?
+    }
+    }
+}
+
+test "clips one after another do not nest" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+    let s = std.bytes.Bytes.new()
+    for i in 0..36u64 { s.push_str("q ${i % 6u64 * 6u64} ${i / 6u64 * 6u64} 4 4 re W n 0 0 1 rg 0 0 40 40 re f Q\n") }
+    let c = render_content("", s.to_str() catch { _ => "" }, [])?
+    for i in 0..6u64 {
+        assert rgb_at(c, i * 6u64 + 1u64, 38u64) == (0u8, 0u8, 255u8) && rgb_at(c, 32u64, 38u64 - i * 6u64) == (0u8, 0u8, 255u8)
+        assert rgb_at(c, i * 6u64 + 5u64, 38u64) == (255u8, 255u8, 255u8)
+    }
+    }
+}
+
+test "a path with more than 200,000 segments keeps every shape" {
+    provide { std.tasks.PoolTasks } {
+    // Thin triangles without `h`, or wide ones, and a pentagon.
+    for thin in [true, false] {
+        let p = Path.new()
+        for i in 0..110_000u64 {
+            let (x, y) = ((i % 300u64).to_f64() / 10.0, (i / 300u64).to_f64() / 20.0)
+            p.move_to(x, y)
+            p.line_to(x + 1.0, y)
+            p.line_to(x + 1.0, if thin { y + 0.01 } else { y + 1.0 })
+            if !thin { p.close() }
+        }
+        p.move_to(32.0, 30.0)
+        p.line_to(38.0, 30.0)
+        p.line_to(39.0, 35.0)
+        p.line_to(35.0, 39.0)
+        p.line_to(31.0, 35.0)
+        p.close()
+        let c = Canvas.new(40u64, 40u64)
+        fill_path(mut c, p, Matrix.identity(), Color.new(0.0, 0.0, 0.0), 1.0, 0u8, true, [])
+        assert rgb_at(c, 35u64, 34u64) == (0u8, 0u8, 0u8) && rgb_at(c, 36u64, 10u64) == (255u8, 255u8, 255u8)
+        assert rgb_at(c, 15u64, 9u64).0 < 160u8
+    }
+    }
+}
+
+test "a polygon that crosses itself is told from one that does not" {
+    let star: [f64; 32] = [0.0; 32]
+    let (xs, ys) = ([5.0f64, 8.0, 0.0, 10.0, 2.0], [10.0f64, 0.0, 6.0, 6.0, 0.0])
+    for i in 0..5u64 { star[2u64 * i] = xs[i]; star[2u64 * i + 1u64] = ys[i] }
+    assert !is_simple(star, 5u64) && is_simple(star, 3u64)
+}
+
+fn tiling(head: str, content: str) -> str {
+    "<< /PatternType 1 /TilingType 1 $head /Length ${content.len()} >>\nstream\n$content\nendstream"
+}
+
+test "tiling patterns keep their scale, gaps and colour" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+    // Cells of 20 with a square of 10, over blue. `cm` does not move the pattern, and the gaps show the blue.
+    let square = tiling("/PaintType 1 /BBox [0 0 10 10] /XStep 20 /YStep 20 /Resources << >>", "1 0 0 rg 0 0 10 10 re f")
+    let c = render_content("/Pattern << /P 5 0 R >>", "0 0 1 rg 0 0 40 40 re f 2 0 0 2 0 0 cm /Pattern cs /P scn 0 0 20 20 re f", [square])?
+    assert rgb_at(c, 5u64, 35u64) == (255u8, 0u8, 0u8) && rgb_at(c, 25u64, 15u64) == (255u8, 0u8, 0u8)
+    assert rgb_at(c, 15u64, 35u64) == (0u8, 0u8, 255u8) && rgb_at(c, 5u64, 25u64) == (0u8, 0u8, 255u8)
+    // Without colours of its own, the one given with the pattern.
+    let plain = tiling("/PaintType 2 /BBox [0 0 10 10] /XStep 20 /YStep 20 /Resources << >>", "0 0 10 10 re f")
+    let u = render_content("/ColorSpace << /C [/Pattern /DeviceRGB] >> /Pattern << /P 5 0 R >>", "/C cs 0 1 0 /P scn 0 0 40 40 re f", [plain])?
+    assert rgb_at(u, 5u64, 35u64) == (0u8, 255u8, 0u8) && rgb_at(u, 15u64, 35u64) == (255u8, 255u8, 255u8)
+    // Cells much smaller than a pixel: half red, half gap.
+    let dust = tiling("/PaintType 1 /BBox [0 0 0.01 0.005] /XStep 0.01 /YStep 0.01 /Resources << >>", "1 0 0 rg 0 0 1 1 re f")
+    let d = render_content("/Pattern << /P 5 0 R >>", "/Pattern cs /P scn 0 0 40 40 re f", [dust])?
+    let (r, g, _) = rgb_at(d, 20u64, 20u64)
+    assert r == 255u8 && g > 120u8 && g < 136u8
+    // Big cells side by side leave no seam.
+    let wide = tiling("/PaintType 1 /BBox [0 0 5000 20.5] /XStep 5000 /YStep 20.5 /Resources << >>", "0 0 5000 20.5 re f")
+    let w = render_content("/Pattern << /P 5 0 R >>", "/Pattern cs /P scn 0 0 40 40 re f", [wide])?
+    assert rgb_at(w, 20u64, 19u64).0 < 4u8 && rgb_at(w, 20u64, 20u64).0 < 4u8
+    }
 }
