@@ -591,7 +591,8 @@ pub fn decode_stream(data: [u8], mut doc: pdf.Doc, stream_id: pdf.ObjId, limit: 
         }
         let hint = std.num.min<u64>(limit, data_len * 7u64 + 1024u64)
         let opts = std.compress.deflate.Options { max_out: limit, max_blocks: 1_000_000u64, size_hint: hint }
-        let out = std.compress.deflate.inflate_zlib(raw, opts) catch { e => fail .Bad { msg: "FlateDecode failed: $e" } }
+        let out: Vec<u8> = Vec.with_capacity(hint)
+        let _ = std.compress.deflate.inflate_zlib_into(raw, opts, mut out) catch { e => fail .Bad { msg: "FlateDecode failed: $e" } }
         if out.len() > limit { fail .Bad { msg: "stream size limit" } }
         return out
     }

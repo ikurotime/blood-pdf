@@ -380,10 +380,19 @@ fn parse_number_token(src: [u8], start: u64) -> (f64, u64) {
     }
     if i < n && src[i] == '.' {
         i += 1u64
-        let scale: f64 = 0.1
+        let facc: u64 = 0u64
+        let fdig: u64 = 0u64
         while i < n {
             let b = src[i]
-            if b >= '0' && b <= '9' { v += (b - '0').to_f64() * scale; scale *= 0.1; i += 1u64 } else { break }
+            if b >= '0' && b <= '9' {
+                if fdig < 18u64 { facc = facc * 10u64 + (b - '0').to_u64(); fdig += 1u64 }
+                i += 1u64
+            } else { break }
+        }
+        if fdig > 0u64 {
+            let div: f64 = 1.0
+            for _ in 0..fdig { div *= 10.0 }
+            v += facc.to_f64() / div
         }
     }
     if i < n && (src[i] == 'e' || src[i] == 'E') {
@@ -2071,6 +2080,8 @@ fn paint_tiling_pattern(mut c: Canvas, data: [u8], mut doc: pdf.Doc, pat_id: pdf
     }
     let sx = tw_use.to_f64() / (bx1 - bx0)
     let sy = th_use.to_f64() / (by1 - by0)
+    let inv_cw = 1.0 / cell_w
+    let inv_ch = 1.0 / cell_h
     let direct = st.fill_alpha >= 0.999999 && st.blend == 0u8 && st.soft_mask.len() == 0u64 && !c.knockout
     let row: u64 = 0
     while row < cov.bh {
@@ -2087,8 +2098,8 @@ fn paint_tiling_pattern(mut c: Canvas, data: [u8], mut doc: pdf.Doc, pat_id: pdf
             if pc > 0.0f32 {
                 let ux = ux0 + inv.a * cc.to_f64()
                 let uy = uy0 + inv.b * cc.to_f64()
-                let cx = std.f64.floor((ux - bx0) / cell_w)
-                let cy = std.f64.floor((uy - by0) / cell_h)
+                let cx = std.f64.floor((ux - bx0) * inv_cw)
+                let cy = std.f64.floor((uy - by0) * inv_ch)
                 let lx = ux - cx * cell_w
                 let ly = uy - cy * cell_h
                 if lx >= bx0 && lx < bx1 && ly >= by0 && ly < by1 {
@@ -3909,7 +3920,7 @@ fn fast_clip_sequence_render(mut c: Canvas, clips: [ClipRec]) needs { std.tasks.
     let w = c.w
     let h = c.h
     let row_len = w * 3u64
-    let rows_per: u64 = if h >= 16u64 { 4u64 } else { 1u64 }
+    let rows_per: u64 = if h >= 64u64 { 16u64 } else { 1u64 }
     let chunk_len = rows_per * row_len
     if chunk_len == 0u64 { return }
     let rgb_slice: [u8] = c.rgb.slice_mut(0u64, c.rgb.len())
