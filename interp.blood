@@ -5471,29 +5471,29 @@ fn paeth_u32(a: u32, b: u32, c: u32) -> u32 {
     if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
 }
 
-fn bigstream_finish_row(mut s: BigImageStream) {
+fn bigstream_finish_row(mut s: BigImageStream, src: [u8]) {
     let rb = s.row_bytes
     if s.png {
-        let tag = s.row_buf[0]
+        let tag = src[0]
         let bpp = std.num.max<u64>(s.ncomp, 1u64)
         if tag == 0u8 {
-            if rb > 0u64 { s.cur_row.copy_from_slice(0u64, s.row_buf, 1u64, rb) }
+            if rb > 0u64 { s.cur_row.copy_from_slice(0u64, src, 1u64, rb) }
         } else if tag == 1u8 {
             if bpp == 3u64 {
-                s.cur_row[0u64] = s.row_buf[1u64]
-                s.cur_row[1u64] = s.row_buf[2u64]
-                s.cur_row[2u64] = s.row_buf[3u64]
+                s.cur_row[0u64] = src[1u64]
+                s.cur_row[1u64] = src[2u64]
+                s.cur_row[2u64] = src[3u64]
                 let i = 3u64
                 while i < rb {
-                    s.cur_row[i] = ((s.row_buf[1u64 + i].to_u32() + s.cur_row[i - 3u64].to_u32()) & 255u32).to_u8()
-                    s.cur_row[i + 1u64] = ((s.row_buf[2u64 + i].to_u32() + s.cur_row[i - 2u64].to_u32()) & 255u32).to_u8()
-                    s.cur_row[i + 2u64] = ((s.row_buf[3u64 + i].to_u32() + s.cur_row[i - 1u64].to_u32()) & 255u32).to_u8()
+                    s.cur_row[i] = ((src[1u64 + i].to_u32() + s.cur_row[i - 3u64].to_u32()) & 255u32).to_u8()
+                    s.cur_row[i + 1u64] = ((src[2u64 + i].to_u32() + s.cur_row[i - 2u64].to_u32()) & 255u32).to_u8()
+                    s.cur_row[i + 2u64] = ((src[3u64 + i].to_u32() + s.cur_row[i - 1u64].to_u32()) & 255u32).to_u8()
                     i += 3u64
                 }
             } else {
                 let i = 0u64
                 while i < rb {
-                    let x = s.row_buf[1u64 + i].to_u32()
+                    let x = src[1u64 + i].to_u32()
                     let a = if i >= bpp { s.cur_row[i - bpp].to_u32() } else { 0u32 }
                     s.cur_row[i] = ((x + a) & 255u32).to_u8()
                     i += 1u64
@@ -5502,13 +5502,13 @@ fn bigstream_finish_row(mut s: BigImageStream) {
         } else if tag == 2u8 {
             let i = 0u64
             while i + 32u64 <= rb {
-                let xv = std.simd.u8x32.load(s.row_buf, 1u64 + i)
+                let xv = std.simd.u8x32.load(src, 1u64 + i)
                 let uv = std.simd.u8x32.load(s.prev_row, i)
                 std.simd.u8x32.store(std.simd.u8x32.wrapping_add(xv, uv), mut s.cur_row, i)
                 i += 32u64
             }
             while i < rb {
-                let x = s.row_buf[1u64 + i].to_u32()
+                let x = src[1u64 + i].to_u32()
                 let up = s.prev_row[i].to_u32()
                 s.cur_row[i] = ((x + up) & 255u32).to_u8()
                 i += 1u64
@@ -5519,23 +5519,23 @@ fn bigstream_finish_row(mut s: BigImageStream) {
                 let u0 = if has_up { s.prev_row[0u64].to_u32() } else { 0u32 }
                 let u1 = if has_up { s.prev_row[1u64].to_u32() } else { 0u32 }
                 let u2 = if has_up { s.prev_row[2u64].to_u32() } else { 0u32 }
-                s.cur_row[0u64] = ((s.row_buf[1u64].to_u32() + (u0 >> 1u32)) & 255u32).to_u8()
-                s.cur_row[1u64] = ((s.row_buf[2u64].to_u32() + (u1 >> 1u32)) & 255u32).to_u8()
-                s.cur_row[2u64] = ((s.row_buf[3u64].to_u32() + (u2 >> 1u32)) & 255u32).to_u8()
+                s.cur_row[0u64] = ((src[1u64].to_u32() + (u0 >> 1u32)) & 255u32).to_u8()
+                s.cur_row[1u64] = ((src[2u64].to_u32() + (u1 >> 1u32)) & 255u32).to_u8()
+                s.cur_row[2u64] = ((src[3u64].to_u32() + (u2 >> 1u32)) & 255u32).to_u8()
                 let i = 3u64
                 while i < rb {
                     let up0 = if has_up { s.prev_row[i].to_u32() } else { 0u32 }
                     let up1 = if has_up { s.prev_row[i + 1u64].to_u32() } else { 0u32 }
                     let up2 = if has_up { s.prev_row[i + 2u64].to_u32() } else { 0u32 }
-                    s.cur_row[i] = ((s.row_buf[1u64 + i].to_u32() + ((s.cur_row[i - 3u64].to_u32() + up0) >> 1u32)) & 255u32).to_u8()
-                    s.cur_row[i + 1u64] = ((s.row_buf[2u64 + i].to_u32() + ((s.cur_row[i - 2u64].to_u32() + up1) >> 1u32)) & 255u32).to_u8()
-                    s.cur_row[i + 2u64] = ((s.row_buf[3u64 + i].to_u32() + ((s.cur_row[i - 1u64].to_u32() + up2) >> 1u32)) & 255u32).to_u8()
+                    s.cur_row[i] = ((src[1u64 + i].to_u32() + ((s.cur_row[i - 3u64].to_u32() + up0) >> 1u32)) & 255u32).to_u8()
+                    s.cur_row[i + 1u64] = ((src[2u64 + i].to_u32() + ((s.cur_row[i - 2u64].to_u32() + up1) >> 1u32)) & 255u32).to_u8()
+                    s.cur_row[i + 2u64] = ((src[3u64 + i].to_u32() + ((s.cur_row[i - 1u64].to_u32() + up2) >> 1u32)) & 255u32).to_u8()
                     i += 3u64
                 }
             } else {
                 let i = 0u64
                 while i < rb {
-                    let x = s.row_buf[1u64 + i].to_u32()
+                    let x = src[1u64 + i].to_u32()
                     let a = if i >= bpp { s.cur_row[i - bpp].to_u32() } else { 0u32 }
                     let up = if s.row_i > 0u64 { s.prev_row[i].to_u32() } else { 0u32 }
                     s.cur_row[i] = ((x + ((a + up) >> 1u32)) & 255u32).to_u8()
@@ -5559,15 +5559,15 @@ fn bigstream_finish_row(mut s: BigImageStream) {
                     let p0 = if i >= 3u64 || has_up { paeth_u32(a0, up0, c0) } else { 0u32 }
                     let p1 = if i >= 3u64 || has_up { paeth_u32(a1, up1, c1) } else { 0u32 }
                     let p2 = if i >= 3u64 || has_up { paeth_u32(a2, up2, c2) } else { 0u32 }
-                    s.cur_row[i] = ((s.row_buf[1u64 + i].to_u32() + p0) & 255u32).to_u8()
-                    if i + 1u64 < rb { s.cur_row[i + 1u64] = ((s.row_buf[2u64 + i].to_u32() + p1) & 255u32).to_u8() }
-                    if i + 2u64 < rb { s.cur_row[i + 2u64] = ((s.row_buf[3u64 + i].to_u32() + p2) & 255u32).to_u8() }
+                    s.cur_row[i] = ((src[1u64 + i].to_u32() + p0) & 255u32).to_u8()
+                    if i + 1u64 < rb { s.cur_row[i + 1u64] = ((src[2u64 + i].to_u32() + p1) & 255u32).to_u8() }
+                    if i + 2u64 < rb { s.cur_row[i + 2u64] = ((src[3u64 + i].to_u32() + p2) & 255u32).to_u8() }
                     i += 3u64
                 }
             } else {
                 let i = 0u64
                 while i < rb {
-                    let x = s.row_buf[1u64 + i].to_u32()
+                    let x = src[1u64 + i].to_u32()
                     let a = if i >= bpp { s.cur_row[i - bpp].to_u32() } else { 0u32 }
                     let up = if s.row_i > 0u64 { s.prev_row[i].to_u32() } else { 0u32 }
                     let cc = if s.row_i > 0u64 && i >= bpp { s.prev_row[i - bpp].to_u32() } else { 0u32 }
@@ -5593,17 +5593,26 @@ fn bigstream_finish_row(mut s: BigImageStream) {
     } else {
         if s.pred == 2u64 {
             let bpp = std.num.max<u64>(s.ncomp, 1u64)
-            for i in bpp..rb {
-                let v = s.row_buf[i].to_u32() + s.row_buf[i - bpp].to_u32()
-                s.row_buf[i] = (v & 255u32).to_u8()
+            let k0 = std.num.min<u64>(bpp, rb)
+            for i in 0..k0 { s.cur_row[i] = src[i] }
+            for i in k0..rb {
+                let v = src[i].to_u32() + s.cur_row[i - bpp].to_u32()
+                s.cur_row[i] = (v & 255u32).to_u8()
             }
+            let iy = s.row_i
+            let out_rgb = std.mem.replace<Vec<f32>>(mut s.out_rgb, [])
+            let newpos = bigstream_blit(s.cur_row.view_of(), iy, s.ncomp, s.cs_kind, s.decode.view_of(),
+                s.ix_map.view_of(), s.iy_map.view_of(), s.order.view_of(), mut s.order_pos, s.bw, mut out_rgb)
+            s.out_rgb = move out_rgb
+            s.order_pos = newpos
+        } else {
+            let iy = s.row_i
+            let out_rgb = std.mem.replace<Vec<f32>>(mut s.out_rgb, [])
+            let newpos = bigstream_blit(src, iy, s.ncomp, s.cs_kind, s.decode.view_of(),
+                s.ix_map.view_of(), s.iy_map.view_of(), s.order.view_of(), mut s.order_pos, s.bw, mut out_rgb)
+            s.out_rgb = move out_rgb
+            s.order_pos = newpos
         }
-        let iy = s.row_i
-        let out_rgb = std.mem.replace<Vec<f32>>(mut s.out_rgb, [])
-        let newpos = bigstream_blit(s.row_buf.view_of(), iy, s.ncomp, s.cs_kind, s.decode.view_of(),
-            s.ix_map.view_of(), s.iy_map.view_of(), s.order.view_of(), mut s.order_pos, s.bw, mut out_rgb)
-        s.out_rgb = move out_rgb
-        s.order_pos = newpos
         s.row_i += 1u64
     }
     s.row_fill = 0u64
@@ -5614,6 +5623,15 @@ fn bigstream_feed(mut s: BigImageStream, data: [u8]) {
     let n = data.len()
     let at: u64 = 0u64
     while at < n && s.ok {
+        if s.row_fill == 0u64 && n - at >= s.stride {
+            if s.row_i >= s.h {
+                s.ok = false
+                return
+            }
+            bigstream_finish_row(mut s, data[at..(at + s.stride)])
+            at += s.stride
+            continue
+        }
         let need = s.stride - s.row_fill
         let take = std.num.min<u64>(need, n - at)
         let dst = s.row_fill
@@ -5625,7 +5643,9 @@ fn bigstream_feed(mut s: BigImageStream, data: [u8]) {
                 s.ok = false
                 return
             }
-            bigstream_finish_row(mut s)
+            let rb = std.mem.replace<Vec<u8>>(mut s.row_buf, Vec.with_capacity<u8>(s.stride))
+            bigstream_finish_row(mut s, rb.view_of())
+            s.row_buf = rb
         }
     }
 }
@@ -5798,9 +5818,10 @@ fn draw_image_stream_big(data: [u8], mut doc: pdf.Doc, dict: pdf.ObjId, stream_i
         ok: true
     }
     let dec = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: expected })
-    let out: Vec<u8> = Vec.with_capacity(65536)
+    let step: u64 = 1_048_576u64
+    let out: Vec<u8> = Vec.with_capacity(step)
     let hdr: Vec<u8> = [0x1fu8, 0x8bu8, 8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 3u8]
-    let hr = dec.push_bounded(hdr.view_of(), 65536u64, mut out) catch {
+    let hr = dec.push_bounded(hdr.view_of(), step, mut out) catch {
         std.compress.gzip.Error.BadMagic => { return false },
         std.compress.gzip.Error.Corrupt => { return false },
         std.compress.gzip.Error.Truncated => { return false },
@@ -5809,7 +5830,6 @@ fn draw_image_stream_big(data: [u8], mut doc: pdf.Doc, dict: pdf.ObjId, stream_i
     }
     let _ = hr
     let empty: Vec<u8> = []
-    let step: u64 = 65536u64
     let body_len = data_len - 6u64
     let crc: u32 = 0u32
     let total: u64 = 0u64
