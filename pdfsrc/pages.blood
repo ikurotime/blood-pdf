@@ -920,11 +920,29 @@ priv fn parse_cnode_fast(src: [u8], start: u64, lim: u64, need_leaf_fields: bool
                 let a = f_skip_ws(src, rp, lim)
                 if a >= lim { return .None }
                 if src[a] == 93u8 { rp = a + 1u64; done = true; continue }
-                let (num, p1) = f_parse_uint(src, a, lim)
-                if p1 == a || num > 0xFFFF_FFFFu64 { return .None }
-                let (gen, p2) = f_parse_uint(src, p1, lim)
-                if p2 == p1 || gen > 65535u64 { return .None }
-                let r = f_skip_ws(src, p2, lim)
+                let num: u64 = 0u64
+                let p1 = a
+                let qn = a
+                while qn < lim {
+                    let b = src[qn]
+                    if b >= 48u8 && b <= 57u8 {
+                        if num <= 0x0FFF_FFFF_FFFF_FFFFu64 { num = num * 10u64 + (b - 48u8).to_u64() }
+                        qn += 1u64
+                    } else { break }
+                }
+                if qn == p1 || num > 0xFFFF_FFFFu64 { return .None }
+                let a2 = f_skip_ws(src, qn, lim)
+                let gen: u64 = 0u64
+                let qg = a2
+                while qg < lim {
+                    let b = src[qg]
+                    if b >= 48u8 && b <= 57u8 {
+                        if gen <= 0x0FFF_FFFF_FFFF_FFFFu64 { gen = gen * 10u64 + (b - 48u8).to_u64() }
+                        qg += 1u64
+                    } else { break }
+                }
+                if qg == a2 || gen > 65535u64 { return .None }
+                let r = f_skip_ws(src, qg, lim)
                 if r >= lim || src[r] != 82u8 || (r + 1u64 < lim && !f_is_delim(src[r + 1u64])) { return .None }
                 ckids_push(mut kids, num.to_u32(), gen.to_u16())
                 rp = r + 1u64
@@ -983,10 +1001,21 @@ priv fn try_page_at_compact(data: [u8], mut doc: Doc, target: u64) -> Option<Pag
     let root_inh = cm_merge_inh(root_node, empty_inh)
     let root_kids = root_node.kids
     let stack: Vec<CFrame> = Vec.with_capacity(32)
-    if ckids_len(root_kids) > 0u64 {
-        stack.push(CFrame { inh: root_inh, kids: root_kids, next: 0u64 })
-    }
     let remaining = target
+    let start_next: u64 = 0u64
+    let rk_n = ckids_len(root_kids)
+    if rk_n >= 4096u64 && target < rk_n {
+        if root_node.declared is .Some(cdv) {
+            if cdv >= 0i64 && cdv.to_u64() == rk_n {
+                // Every root child contributes exactly one page: jump straight to the target child.
+                remaining = 0u64
+                start_next = target
+            }
+        }
+    }
+    if rk_n > 0u64 {
+        stack.push(CFrame { inh: root_inh, kids: root_kids, next: start_next })
+    }
     while stack.len() > 0u64 {
         let fi = stack.len() - 1u64
         let cur_kids = stack[fi].kids
