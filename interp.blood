@@ -3130,29 +3130,47 @@ fn try_fast_dot_ops(src: [u8], mut c: Canvas, st: GState, pos0: u64) -> (bool, u
             if qr4 >= n { break }
             let (ry2, pr4) = parse_number_token(src, qr4)
             let qr5 = skip_ws(src, pr4)
-            if qr5 >= n || src[qr5] != 'l' { break }
-            let qr6 = skip_ws(src, qr5 + 1u64)
-            if qr6 >= n { break }
-            let (rx3, pr5) = parse_number_token(src, qr6)
-            let qr7 = skip_ws(src, pr5)
-            if qr7 >= n { break }
-            let (ry3, pr6) = parse_number_token(src, qr7)
-            let qr8 = skip_ws(src, pr6)
-            if qr8 >= n { break }
-            let qf = skip_ws(src, qr8)
+            if qr5 >= n { break }
+            if src[qr5] == 'l' {
+                let qr6 = skip_ws(src, qr5 + 1u64)
+                if qr6 >= n { break }
+                let (rx3, pr5) = parse_number_token(src, qr6)
+                let qr7 = skip_ws(src, pr5)
+                if qr7 >= n { break }
+                let (ry3, pr6) = parse_number_token(src, qr7)
+                let qr8 = skip_ws(src, pr6)
+                if qr8 >= n { break }
+                let qf = skip_ws(src, qr8)
+                let qf2 = if qf < n && src[qf] == 'h' && (qf + 1u64 >= n || is_delim(src[qf + 1u64])) { skip_ws(src, qf + 1u64) } else { qf }
+                if qf2 >= n || src[qf2] != 'f' || (qf2 + 1u64 < n && !is_delim(src[qf2 + 1u64])) { break }
+                let (ax0, ay0) = st.ctm.apply(x1, y1)
+                let (ax1, ay1) = st.ctm.apply(x2, y2)
+                let (ax2, ay2) = st.ctm.apply(rx1, ry1)
+                let (ax3, ay3) = st.ctm.apply(rx2, ry2)
+                let (ax4, ay4) = st.ctm.apply(rx3, ry3)
+                let ar2 = (ax0 * ay1 - ax1 * ay0) + (ax1 * ay2 - ax2 * ay1) + (ax2 * ay3 - ax3 * ay2)
+                    + (ax3 * ay4 - ax4 * ay3) + (ax4 * ay0 - ax0 * ay4)
+                let area = std.f64.abs(ar2) * 0.5
+                let mx = (ax0 + ax1 + ax2 + ax3 + ax4) / 5.0
+                let my = (ay0 + ay1 + ay2 + ay3 + ay4) / 5.0
+                if area <= 0.0 || mx < -1.0 || my < -1.0 || mx > c.w.to_f64() + 1.0 || my > c.h.to_f64() + 1.0 { break }
+                if same_col { dot_add_raw(mut c, mx, my, area) } else { dot_add(mut c, mx, my, area, fcol, falpha, 0u8) }
+                p = qf2 + 1u64
+                count += 1u64
+                continue
+            }
+            // Four-vertex quad: "x y m x1 y1 l x2 y2 l x3 y3 [h] f"
+            let qf = qr5
             let qf2 = if qf < n && src[qf] == 'h' && (qf + 1u64 >= n || is_delim(src[qf + 1u64])) { skip_ws(src, qf + 1u64) } else { qf }
             if qf2 >= n || src[qf2] != 'f' || (qf2 + 1u64 < n && !is_delim(src[qf2 + 1u64])) { break }
-            // shoelace 4 vertices in device space
             let (ax0, ay0) = st.ctm.apply(x1, y1)
             let (ax1, ay1) = st.ctm.apply(x2, y2)
             let (ax2, ay2) = st.ctm.apply(rx1, ry1)
             let (ax3, ay3) = st.ctm.apply(rx2, ry2)
-            let (ax4, ay4) = st.ctm.apply(rx3, ry3)
-            let ar2 = (ax0 * ay1 - ax1 * ay0) + (ax1 * ay2 - ax2 * ay1) + (ax2 * ay3 - ax3 * ay2)
-                + (ax3 * ay4 - ax4 * ay3) + (ax4 * ay0 - ax0 * ay4)
+            let ar2 = (ax0 * ay1 - ax1 * ay0) + (ax1 * ay2 - ax2 * ay1) + (ax2 * ay3 - ax3 * ay2) + (ax3 * ay0 - ax0 * ay3)
             let area = std.f64.abs(ar2) * 0.5
-            let mx = (ax0 + ax1 + ax2 + ax3 + ax4) / 5.0
-            let my = (ay0 + ay1 + ay2 + ay3 + ay4) / 5.0
+            let mx = (ax0 + ax1 + ax2 + ax3) * 0.25
+            let my = (ay0 + ay1 + ay2 + ay3) * 0.25
             if area <= 0.0 || mx < -1.0 || my < -1.0 || mx > c.w.to_f64() + 1.0 || my > c.h.to_f64() + 1.0 { break }
             if same_col { dot_add_raw(mut c, mx, my, area) } else { dot_add(mut c, mx, my, area, fcol, falpha, 0u8) }
             p = qf2 + 1u64
